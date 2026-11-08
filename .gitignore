@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+
+# Runtime / local data
+.odmplan_cache/
+.odmplan_jobs/
+output/
+cuda_work/
+screenshots/
+三维建模/
+
+# Bundled third-party binaries (download separately; see tools/README.md)
+tools/colmap-*/
+tools/openmvs-*/
+
+# Logs / temp
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

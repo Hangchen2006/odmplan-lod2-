@@ -1,0 +1,18 @@
+# odmplan 依赖（本机使用预配置环境，可不在线安装）
+#
+# 运行时 Python 3.12（D:\anaconda\envs\pytorch\python.exe）
+# 重建依赖额外从 D:\anaconda\envs\recon\Lib\site-packages 加载
+
+numpy>=1.26
+Pillow>=10.0
+opencv-python>=4.8
+scipy>=1.10
+PyQt5>=5.15
+PyOpenGL>=3.1
+pycolmap>=4.2
+open3d>=0.18
+tifffile>=2024.1
+reportlab>=4.0
+
+# GPU MVS 需要 CUDA 版 PyTorch（可选，缺失时自动回退 CPU）
+# torch>=2.4+cu121
