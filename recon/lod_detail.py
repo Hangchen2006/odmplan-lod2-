@@ -618,7 +618,7 @@ def _add_building(mb: _DetailMesh, b, opt: DetailOptions,
             _door(mb, P(length * 0.5, ground + 0.04, 0.0), ex, ez, opt)
 
 
-def build_detail_mesh(buildings, options: DetailOptions | None = None
+def build_detail_mesh(buildings, options: DetailOptions | None = None, *, face_owners=None
                       ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """返回 detail 的 V,F,face_types；失败/无细节时返回空数组。"""
     opt = options or DetailOptions()
@@ -627,12 +627,16 @@ def build_detail_mesh(buildings, options: DetailOptions | None = None
         b.footprint_xz for b in buildings
         if str(getattr(b, "kind", "")) == "shed" and getattr(b, "footprint_xz", None) is not None
     ]
-    for b in buildings:
+    for bi, b in enumerate(buildings):
+        start = len(mb.faces)
         try:
             _add_building(mb, b, opt, shed_polys=shed_polys,
                           _detect_boxes=getattr(opt, "window_boxes", None))
         except Exception:
             continue
+        finally:
+            if face_owners is not None:
+                face_owners.extend([bi] * (len(mb.faces) - start))
     if not mb.faces:
         return (np.zeros((0, 3), np.float64), np.zeros((0, 3), np.int32),
                 np.zeros((0,), dtype=object))
@@ -648,7 +652,7 @@ def _material_color(typ: str) -> np.ndarray:
     return STANDARD_FACE_COLORS.get(typ, STANDARD_FACE_COLORS["wall"])
 
 
-def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None) -> tuple:
+def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None, *, palette=None) -> tuple:
     """按面类型写 OBJ + MTL，Blender/MeshLab 打开后直接带材质分组。"""
     from pathlib import Path
 
@@ -680,15 +684,17 @@ def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None) -> tu
     with open(mtl_path, "w", encoding="utf-8", newline="\n") as f:
         f.write("# Orbit3D LOD2.5 materials\n")
         for typ in seen:
-            c = np.asarray(_material_color(typ), np.float64) / 255.0
+            base = typ.split("_b", 1)[0]
+            color = palette[typ] if palette is not None and typ in palette else _material_color(base)
+            c = np.asarray(color, np.float64) / 255.0
             f.write(f"newmtl {typ}\n")
             f.write(f"Ka {c[0]:.4f} {c[1]:.4f} {c[2]:.4f}\n")
             f.write(f"Kd {c[0]:.4f} {c[1]:.4f} {c[2]:.4f}\n")
-            if typ == "glass":
+            if base == "glass":
                 f.write("Ks 0.55 0.62 0.70\nNs 80\nillum 2\nd 1.0\n")
-            elif typ == "roof":
+            elif base == "roof":
                 f.write("Ks 0.06 0.06 0.06\nNs 12\nillum 2\nd 1.0\n")
-            elif typ == "shed_roof":
+            elif base == "shed_roof":
                 f.write("Ks 0.18 0.12 0.08\nNs 28\nillum 2\nd 1.0\n")
             else:
                 f.write("Ks 0.04 0.04 0.04\nNs 8\nillum 2\nd 1.0\n")

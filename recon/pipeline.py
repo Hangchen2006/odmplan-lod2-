@@ -760,7 +760,9 @@ class ReconstructionPipeline:
             + ("OpenMVS ReconstructMesh(+Refine) + COLMAP mesh_texturer"
                if textured else "网格 + 顶点色"),
             ortho_note,
-            "纹理图集用于实时查看；OBJ+MTL+PNG 可在 Blender / MeshLab 中直接打开",
+            ("规则化材质详见 odm_texturing/model_detailed.obj 和同名 MTL，取色记录见 mesh_meta.json"
+             if getattr(mesh, "material_backend", "") else
+             "纹理图集用于实时查看；OBJ+MTL+PNG 可在 Blender / MeshLab 中直接打开"),
         ]
         if refill and int(refill.get("count") or 0) > 0:
             notes.append(
@@ -853,6 +855,7 @@ class ReconstructionPipeline:
                 "textured": bool(mesh is not None and getattr(mesh, "textured_obj", None)),
                 "texture_px": tex_px,
                 "texture_atlas": tex_rel,
+                "texture_backend": getattr(mesh, "material_backend", ""),
                 "elapsed_sec": float(mesh.elapsed) if mesh else 0.0,
                 "error": mesh_error,
             },
@@ -925,6 +928,8 @@ class ReconstructionPipeline:
         textured = bool(mesh is not None and getattr(mesh, "textured_obj", None))
         tex_line = ("model_textured.obj / .mtl / *_texture.png 真实影像纹理（Blender / MeshLab 可直接打开）"
                     if textured else "纹理网格未生成（顶点色）")
+        if getattr(mesh, "material_backend", ""):
+            tex_line = "odm_texturing/model_detailed.obj + .mtl 分组材质，取色记录见同目录 mesh_meta.json"
         ortho_line = (f"odm_orthophoto.tif 正射影像 {ortho.width}×{ortho.height} @ "
                       f"{ortho.resolution_m * 100:.1f}cm/px" if ortho
                       else "odm_orthophoto.tif 未生成")

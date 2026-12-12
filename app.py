@@ -747,7 +747,7 @@ class MainWindow(QMainWindow):
             "规则化建筑：墙竖直、屋顶拟合平面（LOD2）。\n"
             "宽幅点云有明确的厂房屋面、屋面凸起和独立邻楼时，自动重建这些体量。\n"
             "厂房立面仅建模经多张照片确认的门窗。\n"
-            "规则化建筑统一使用标准色（浅墙、深灰屋顶、灰绿地面）。\n"
+            "按建筑和部件从多张照片取色，证据不足时使用标准色。\n"
             "真实表面：OpenMVS/COLMAP 有机网格（原路径）。\n"
             "规则化失败时自动回退真实表面。")
         grid.addWidget(self.mesh_style_combo, 1, 1)
@@ -1026,7 +1026,7 @@ class MainWindow(QMainWindow):
         self.texture_chk.setChecked(True)
         self.texture_chk.setToolTip(
             "显示已有的照片正射/图集纹理。\n"
-            "规则化建筑默认是标准色平涂，不自动打开照片纹理；\n"
+            "规则化建筑使用分组材质，照片取色无需打开纹理。\n"
             "仅当成果里已有图集时才能勾选。")
         self.texture_chk.setEnabled(False)
         self.texture_chk.toggled.connect(lambda v: self.viewer.set_show_texture(v))
@@ -2123,7 +2123,9 @@ class MainWindow(QMainWindow):
                 # 延迟再查一次（paintGL 可能稍后才上传）
                 QTimer.singleShot(250, self._refresh_texture_status_label)
         else:
-            self.stat_labels["texture"].setText("标准色（无照片图集）")
+            sampled = (report.get("mesh") or {}).get("texture_backend") == "photo_colors"
+            self.stat_labels["texture"].setText(
+                "照片取色（分组材质）" if sampled else "标准色（无照片图集）")
         ortho = report.get("orthophoto", {}) or {}
         dsm = report.get("dsm", {}) or {}
         if ortho.get("width"):

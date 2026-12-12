@@ -10444,22 +10444,21 @@ def _flat_shade(V: np.ndarray, F: np.ndarray
     return V2, F2, N2
 
 
-def _drop_sliver_faces_typed(V: np.ndarray, F: np.ndarray, types: np.ndarray
-                             ) -> tuple[np.ndarray, np.ndarray]:
+def _sliver_keep_mask(V: np.ndarray, F: np.ndarray) -> np.ndarray:
     if len(F) == 0:
-        return F, types
+        return np.zeros(0, dtype=bool)
     area, aspect = _face_areas_aspects(V, F)
     keep = (area >= 0.025) & (aspect <= 40.0)
     if int(keep.sum()) < max(2, int(len(F) * 0.5)):
         keep = area >= min(0.025, 0.008)
-    return F[keep], np.asarray(types, dtype=object)[keep]
+    return keep
 
 
 def build_mesh_from_buildings(buildings: list[Building],
                               settings: Settings | None = None, *,
                               use_default_envelope: bool = True,
                               wall_openings: dict | None = None,
-                              window_frames=None,
+                              window_frames=None, face_owners=None,
                               ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """挤出墙 + 屋顶三角网。平屋面带闭合挑檐和有厚度的女儿墙。返回 view-space V,F,N,face_types。"""
     verts: list[list[float]] = []
@@ -10473,6 +10472,8 @@ def build_mesh_from_buildings(buildings: list[Building],
     def add_tri(i0, i1, i2, typ: str) -> None:
         faces.append([int(i0), int(i1), int(i2)])
         types.append(typ)
+        if face_owners is not None:
+            face_owners.append(bi)
 
     def add_wall_quad(bot_i, top_i, bot_j, top_j, typ: str = "wall") -> None:
         # 与旧实现相同绕序：法线朝环的右侧（外环向外、内孔向孔内）
@@ -10738,7 +10739,10 @@ def build_mesh_from_buildings(buildings: list[Building],
     F = np.asarray(faces, np.int32)
     T = np.asarray(types, dtype=object)
     if not wall_openings:
-        F, T = _drop_sliver_faces_typed(V, F, T)
+        kept = _sliver_keep_mask(V, F)
+        F, T = F[kept], T[kept]
+        if face_owners is not None:
+            face_owners[:] = np.asarray(face_owners)[kept].tolist()
     if len(F) == 0:
         empty_t = np.zeros((0,), dtype=object)
         return (np.zeros((0, 3), np.float64), np.zeros((0, 3), np.int32),
@@ -10861,8 +10865,9 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         _log(log, "LOD2：未检出足够大的建筑足迹")
         return None
     p(0.35, f"LOD2：建模 {len(buildings)} 栋")
+    owners = []
     V_view, F, N_view, face_types = build_mesh_from_buildings(
-        buildings, settings, use_default_envelope=prepared_buildings is None)
+        buildings, settings, use_default_envelope=prepared_buildings is None, face_owners=owners)
     if len(V_view) < 8 or len(F) < 4:
         _log(log, "LOD2：网格为空")
         return None
@@ -10894,9 +10899,11 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                 if any(openings.values()):
                     from .lod_detail import _DetailMesh
                     frames = _DetailMesh() if settings.lod_detail and not use_photo else None
+                    opened_owners = []
                     V_view, F, N_view, face_types = build_mesh_from_buildings(
                         buildings, settings, use_default_envelope=False, wall_openings=openings,
-                        window_frames=frames)
+                        window_frames=frames, face_owners=opened_owners)
+                    owners = opened_owners
                     window_frames = frames
                     V_enu = V_view @ r_up
                     N_enu = N_view @ r_up
@@ -10928,6 +10935,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
             F = np.vstack([F, np.asarray(window_frames.faces, np.int32) + len(V_view)])
             V_view = np.vstack([V_view, window_frames.verts])
             face_types = np.concatenate([face_types, window_frames.types])
+            owners.extend([-1] * len(window_frames.faces))
             _log(log, f"工厂标准色：已为实测窗添加窗框和窗台，共 {len(window_frames.faces)} 面")
         elif prepared_buildings is None and bool(getattr(settings, "lod_detail", True)):
             try:
@@ -10976,7 +10984,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                 dopt.building_demo_doors = _dsrc != "photo"
                 dopt.skip_eaves = True
                 dopt.skip_parapet = True
-                dV, dF, dT = build_detail_mesh(buildings, dopt)
+                dV, dF, dT = build_detail_mesh(buildings, dopt, face_owners=owners)
                 if len(dF):
                     base_v = len(V_view)
                     V_view = np.vstack([V_view, dV])
@@ -10997,13 +11005,35 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
             V_view, F, pts, buildings, colors=cols_in, face_types=face_types)
         palette = dict(STANDARD_FACE_COLORS)
         palette.update(DETAIL_FACE_COLORS)
-        V_view, F, colors, face_types = color_mesh_by_face_type(
-            V_view, F, face_types, palette=palette)
+        owners.extend([-1] * (len(F) - len(owners)))
+        materials = face_types
+        material_report = {}
+        from .config import resolve_image_dir
+        cameras = getattr(dense, "cameras", None) or getattr(sfm, "cameras", None)
+        image_dir = resolve_image_dir(sfm, settings)
+        if cameras and image_dir:
+            from .lod_materials import estimate
+            p(0.70, "LOD2：多视角照片取色")
+            try:
+                materials, palette, material_report = estimate(
+                    V_view @ r_up, F, face_types, np.asarray(owners), cameras,
+                    image_dir, palette, cancel=cancel,
+                    cloud=pts[::max(1, len(pts) // 160000)] @ r_up)
+                count = sum(row["source"] == "photos" for row in material_report.values())
+                _log(log, f"LOD2：照片取色 {count}/{len(material_report)} 组，其余采用标准色")
+            except Exception as exc:
+                if cancel is not None and cancel.is_set():
+                    raise
+                _log(log, f"LOD2：照片取色失败，保留标准色：{exc}")
+        else:
+            _log(log, "LOD2：无相机或影像目录，保留标准色")
+        V_view, F, colors, materials = color_mesh_by_face_type(
+            V_view, F, materials, palette=palette)
         from .meshing import ensure_vertex_normals
         N_view = ensure_vertex_normals(V_view, F, None).astype(np.float64)
         V_enu = V_view @ r_up
         N_enu = N_view @ r_up
-        _log(log, "LOD2：使用标准色（浅墙 / 深灰屋顶 / 铺装与绿地），未生成照片图集")
+        _log(log, "LOD2：使用分组材质，未生成照片图集")
     else:
         tex_data = _texture_with_ortho(
             sfm, V_enu, F, workspace, settings,
@@ -11110,6 +11140,8 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                 if int(_keep.sum()) >= int(0.5 * len(F)) and int(_keep.sum()) < len(F):
                     _drop = int(len(F) - _keep.sum())
                     F = F[_keep]
+                    if not use_photo:
+                        materials = materials[_keep]
                     face_types = [t for t, k in zip(face_types, _keep) if k]
                     _log(log, f"LOD2：裁掉足迹外三角面 {_drop} 个")
     except Exception:
@@ -11132,7 +11164,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         if not use_photo and len(face_types) == len(F):
             from .lod_detail import write_grouped_obj
             obj2, mtl2 = write_grouped_obj(
-                workspace / "model_detailed.obj", V_view, F, face_types)
+                workspace / "model_detailed.obj", V_view, F, materials, palette=palette)
             _log(log, f"LOD2.5：材质分组 OBJ {obj2.name} + {mtl2.name}")
     except Exception as exc:
         _log(log, f"LOD2.5 材质 OBJ 跳过：{exc}")
@@ -11151,6 +11183,10 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         "has_ground_plane": False,
         "elapsed_sec": time.time() - t0,
     }
+    if not use_photo:
+        meta["materials"] = material_report
+        if any(row["sources"] for row in material_report.values()):
+            meta["texture_backend"] = "photo_colors"
     try:
         ft = np.asarray(face_types, dtype=object)
         meta["has_ground_plane"] = bool(
@@ -11200,7 +11236,8 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         face_count=int(len(F)), elapsed=time.time() - t0,
         uvs=None if uvs is None else np.asarray(uvs, np.float32),
         texture_path=Path(texture_path) if texture_path else None,
-        textured_obj=textured_obj, textured_mtl=textured_mtl, uv_flip=uv_flip)
+        textured_obj=textured_obj, textured_mtl=textured_mtl, uv_flip=uv_flip,
+        material_backend=meta["texture_backend"] if not use_photo else "")
 
 
 

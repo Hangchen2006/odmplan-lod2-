@@ -288,6 +288,7 @@ def remesh_lod2(cloud: Path, source_run: Path, output_root: Path,
         "texture_atlas": "",
         "uv_flip": 0,
         "color_mode": "standard",
+        "texture_backend": meta.get("texture_backend", "standard_colors"),
         "source_run": str(source_run),
         "source_cloud": str(cloud),
         "remesh": ("lod2_primary_and_adjacent_roof" if adjacent_roof else
@@ -303,7 +304,7 @@ def remesh_lod2(cloud: Path, source_run: Path, output_root: Path,
     notes = [n for n in (report.get("notes") or [])
              if "正射贴图" not in str(n) and "照片图集" not in str(n)]
     notes.append(
-        "本成果在已有点云上走默认 LOD2 重网格（分翼屋面、闭合挑檐、双坡雨棚、附属棚屋、铺装/绿地标准色），"
+        "本成果在已有点云上走默认 LOD2 重网格（多视角取色，证据不足时使用标准色），"
         "未重跑空三/稠密，未自动加载照片图集。"
     )
     # 雨棚依据
@@ -340,7 +341,7 @@ def remesh_lod2(cloud: Path, source_run: Path, output_root: Path,
         f"LOD2 remesh (default run_mesh)  {datetime.now():%Y-%m-%d %H:%M:%S}\n"
         f"source_run: {source_run}\n"
         f"cloud: {cloud}\n"
-        f"color_mode: standard   lod_detail: on\n"
+        f"materials: {mesh_info['texture_backend']}   lod_detail: on\n"
         f"vertices: {len(V)}   faces: {len(F)}\n"
         "打开：完全重启软件 → 历史成果 → 本目录；勾选「网格」，关闭「纹理」。\n\n"
     )

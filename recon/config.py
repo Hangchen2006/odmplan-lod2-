@@ -157,7 +157,7 @@ class Settings:
     run_dense: bool = True
     run_mesh: bool = True
     mesh_style: str = "lod2"          # organic | lod2（规则化建筑）
-    # LOD2 默认标准色（按墙/屋/地面类型平涂），不自动生成照片图集。
+    # LOD2 默认按建筑和材质多视角取色，证据不足时用标准色，不生成照片图集。
     # photo = 走按面正射图集（lod2_ortho_tex），失败再回退 COLMAP。
     lod_color_mode: str = "standard"  # standard | photo
     lod_min_building_area_m2: float = 15.0
@@ -466,6 +466,7 @@ class MeshResult:
     textured_obj: Path | None = None
     textured_mtl: Path | None = None
     uv_flip: bool = False         # False: PLY/图集左上原点，与 QImage 上传一致；texturer 可按采样改写
+    material_backend: str = ""
 
 
 @dataclass
