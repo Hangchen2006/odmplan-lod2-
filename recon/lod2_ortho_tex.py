@@ -51,7 +51,8 @@ def face_geometry(vertices, faces):
 
 def group_coplanar_faces(vertices, faces, angle_deg: float = _ANGLE_DEG,
                          dist_tol: float = _PLANE_DIST_M,
-                         min_area: float = _MIN_FACE_AREA) -> list[dict]:
+                         min_area: float = _MIN_FACE_AREA, *,
+                         oriented=False) -> list[dict]:
     """按法向夹角 + 平面距离把三角面合成共面组。
 
     每组含 face_indices、normal（单位、朝外/朝上）、centroid、area、kind
@@ -76,7 +77,7 @@ def group_coplanar_faces(vertices, faces, angle_deg: float = _ANGLE_DEG,
         best_abs = 1e9
         for gi, g in enumerate(groups):
             dot = float(np.dot(n[i], g["normal"]))
-            if abs(dot) < cos_thresh:
+            if (dot if oriented else abs(dot)) < cos_thresh:
                 continue
             # 平面 n·x = d；法向相反仍是同一平面，距离相同
             dist = abs(float(np.dot(g["normal"], c[i]) - g["d"]))
@@ -116,7 +117,7 @@ def group_coplanar_faces(vertices, faces, angle_deg: float = _ANGLE_DEG,
         best, best_abs = -1, 1e9
         for gi, g in enumerate(groups):
             dot = float(np.dot(n[i], g["normal"]))
-            if abs(dot) < loose_cos:
+            if (dot if oriented else abs(dot)) < loose_cos:
                 continue
             dist = abs(float(np.dot(g["normal"], c[i]) - g["d"]))
             if dist < best_abs:
@@ -144,9 +145,8 @@ def group_coplanar_faces(vertices, faces, angle_deg: float = _ANGLE_DEG,
         if kind == "roof":
             if float(np.dot(nn, up)) < 0:
                 nn = -nn
-        else:
-            if float(np.dot(nn, gcent - origin)) < 0:
-                nn = -nn
+        elif not oriented and float(np.dot(nn, gcent - origin)) < 0:
+            nn = -nn
         d = float(np.dot(nn, gcent))
         # 用更新后的法向重算 d（面积加权重心在平面上更稳）
         pts = c[idxs]
@@ -353,7 +353,8 @@ def _sample_group_points(vertices, faces, group: dict, n_per_face: int = 3) -> n
     return np.asarray(pts, np.float64)
 
 
-def _render_depth(cam: dict, vertices, faces, max_side: int = 480) -> tuple[np.ndarray, float]:
+def _render_depth(cam: dict, vertices, faces, max_side: int = 480, *,
+                  perspective=False) -> tuple[np.ndarray, float]:
     """粗深度图，用于遮挡判断。数值是相机 z。"""
     fx, fy, cx, cy, w0, h0 = _intrinsics(cam)
     if w0 <= 0 or h0 <= 0:
@@ -373,11 +374,12 @@ def _render_depth(cam: dict, vertices, faces, max_side: int = 480) -> tuple[np.n
         if np.min(ztri) <= 1e-6:
             continue
         pts = np.column_stack((us[tri], vs[tri]))
-        _fill_depth_triangle(depth, pts, ztri)
+        _fill_depth_triangle(depth, pts, ztri, perspective=perspective)
     return depth, scale
 
 
-def _fill_depth_triangle(depth: np.ndarray, pts: np.ndarray, ztri: np.ndarray) -> None:
+def _fill_depth_triangle(depth: np.ndarray, pts: np.ndarray, ztri: np.ndarray, *,
+                         perspective=False) -> None:
     h, w = depth.shape
     x = pts[:, 0]
     y = pts[:, 1]
@@ -403,7 +405,12 @@ def _fill_depth_triangle(depth: np.ndarray, pts: np.ndarray, ztri: np.ndarray) -
     mask = (a >= -1e-4) & (b >= -1e-4) & (c >= -1e-4)
     if not np.any(mask):
         return
-    zz = (a * z0 + b * z1 + c * z2).astype(np.float32)
+    if perspective:
+        # Screen-space barycentrics interpolate reciprocal camera depth.
+        inv = a / z0 + b / z1 + c / z2
+        zz = np.reciprocal(np.maximum(inv, 1e-12)).astype(np.float32)
+    else:
+        zz = (a * z0 + b * z1 + c * z2).astype(np.float32)
     sl = depth[miny:maxy + 1, minx:maxx + 1]
     upd = mask & (zz < sl)
     sl[upd] = zz[upd]
@@ -432,6 +439,10 @@ def _visible_projection(projection, cam, depth, scale, margin=8.0, z_eps=0.12):
     return in_img, vis
 
 
+def _industrial_wall(group):
+    return group.get("kind") == "wall" and "surface_class" in group
+
+
 def score_cameras(group: dict, vertices, faces, cameras: list[dict],
                   top_k: int = 10, *, occlusion_mesh=None) -> list[tuple[float, int, dict]]:
     """为共面组打分，返回 (score, cam_index, stats) 降序。"""
@@ -450,6 +461,12 @@ def score_cameras(group: dict, vertices, faces, cameras: list[dict],
         if dist < 1e-3:
             continue
         frontal = float(np.dot(vec, n) / dist)
+        # A nadir camera can be in front of a wall but see mostly roof at
+        # the image margin. Require the optical axis to face the facade too.
+        if _industrial_wall(group):
+            axis = np.asarray(cam["R"], np.float64).reshape(3, 3)[2]
+            if -axis @ n < 0.25 or frontal < 0.30:
+                continue
         # 屋面常只有斜视航片（相机仅略高于屋顶），放宽正对阈值
         min_front = 0.05 if group.get("kind") == "roof" else 0.15
         if frontal < min_front:
@@ -470,7 +487,8 @@ def score_cameras(group: dict, vertices, faces, cameras: list[dict],
     occlusion_vertices, occlusion_faces = occlusion_mesh or (vertices, faces)
     for _, i, frontal, cover, dist, ppm in prelim:
         cam = cameras[i]
-        depth, scale = _render_depth(cam, occlusion_vertices, occlusion_faces)
+        depth, scale = _render_depth(cam, occlusion_vertices, occlusion_faces,
+                                     perspective=_industrial_wall(group))
         in_img, vis = _visible_samples(pts, cam, depth, scale)
         vis_r = float(vis.mean()) if len(pts) else 0.0
         in_r = float(in_img.mean()) if len(pts) else 0.0
@@ -858,9 +876,11 @@ def _render_visible_patch(vertices, faces, group, ranked, cameras, image_dir,
         if not len(missing):
             break
         cam = cameras[index]
-        if index not in depth_cache:
-            depth_cache[index] = _render_depth(cam, *occlusion_mesh, max_side=720)
-        depth, scale = depth_cache[index]
+        key = (index, _industrial_wall(group))
+        if key not in depth_cache:
+            depth_cache[key] = _render_depth(cam, *occlusion_mesh, max_side=720,
+                                             perspective=_industrial_wall(group))
+        depth, scale = depth_cache[key]
         projection = project_points(world[missing], cam)
         _, visible = _visible_projection(projection, cam, depth, scale)
         if not visible.any():
@@ -908,7 +928,9 @@ def texture_lod2_ortho(vertices_enu, faces, cameras: list[dict], image_dir: Path
         groups = []
         for kind in np.unique(classes):
             selection = np.flatnonzero(classes == kind)
-            for group in group_coplanar_faces(V, F[selection]):
+            # Industrial envelopes have outward winding. A site-wide centroid
+            # can sit behind either building's facing wall across a passage.
+            for group in group_coplanar_faces(V, F[selection], oriented=fill_visible):
                 group["face_indices"] = selection[group["face_indices"]]
                 group["surface_class"] = str(kind)
                 groups.append(group)

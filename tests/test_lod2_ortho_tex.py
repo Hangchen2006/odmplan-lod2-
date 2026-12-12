@@ -258,3 +258,41 @@ def test_split_groups_spatially_tiles_large_plane():
     assert len(tiles) >= 2
     assert abs(sum(g["area"] for g in tiles) - 400.0) < 1e-6
     assert all(g["kind"] == "roof" for g in tiles)
+
+
+def test_industrial_walls_keep_winding_across_a_passage():
+    v, f = _box_mesh()
+    vertices = np.vstack([v, v + [0, 9, 0]])
+    faces = np.vstack([f[6:8], f[4:6] + len(v)])
+    groups = group_coplanar_faces(vertices, faces, oriented=True)
+    first, second = sorted(groups, key=lambda g: g["centroid"][1])
+    np.testing.assert_allclose(first["normal"], [0, 1, 0])
+    np.testing.assert_allclose(second["normal"], [0, -1, 0])
+
+
+def test_nadir_photo_does_not_texture_industrial_wall(tmp_path):
+    from PIL import Image
+
+    vertices, faces = _box_mesh()
+    rotation = np.diag([1, -1, -1])
+    center = np.array([2, -5, 15])
+    camera = dict(name="nadir.png", center=center, R=rotation, t=-rotation @ center,
+                  model="PINHOLE", params=[55, 55, 64, 64], width=128, height=128)
+    Image.new("RGB", (128, 128), "red").save(tmp_path / camera["name"])
+    result = texture_lod2_ortho(vertices, faces[2:6], [camera], tmp_path,
+                                tmp_path / "tex", max_atlas=256, fill_visible=True,
+                                face_classes=["roof", "roof", "wall", "wall"])
+    groups = {g["kind"]: g for g in result["groups"]}
+    assert groups["roof"]["coverage"] > .9
+    assert groups["wall"]["coverage"] == 0
+    assert not groups["wall"]["sources"]
+
+
+def test_oblique_roof_depth_uses_inverse_depth_for_occlusion():
+    from recon.lod2_ortho_tex import _fill_depth_triangle
+
+    depth = np.full((5, 5), np.inf)
+    _fill_depth_triangle(depth, np.array([[0, 0], [4, 0], [0, 4]]),
+                         np.array([2., 6., 6.]), perspective=True)
+    assert depth[1, 1] == pytest.approx(3.)
+    assert np.isinf(depth[4, 4])

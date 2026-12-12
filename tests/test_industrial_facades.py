@@ -81,3 +81,39 @@ def test_measured_shutters_require_tighter_cross_view_alignment():
     tight = {"door": [([363, 101, 474, 210], .34, "shutter")]}
     assert not any(_confirm(views, {"shutter_a": first, "shutter_b": loose}, cameras)[0].values())
     assert len(_confirm(views, {"shutter_a": first, "shutter_b": tight}, cameras)[0][0, 1]) == 1
+
+
+def test_inset_plane_for_windows_does_not_change_shutter_rule():
+    x, y = np.meshgrid(np.arange(3, 37), np.arange(3, 9))
+    plane = np.column_stack([x.ravel(), y.ravel(), np.full(x.size, 1.8)])
+    args = (plane, np.zeros(2), np.array([1., 0.]), 40, 0, 12)
+    assert _wall_offset(*args) is None
+    assert _wall_offset(*args, allow_inset=True) == pytest.approx(-1.8, abs=.13)
+
+
+def test_recovery_requires_oblique_pair_on_measured_plane_and_two_full_frames():
+    from recon.industrial_facades import _recover_windows, _window_planes
+
+    building = _block(np.array([[0., 0.], [14., 0.], [14., 8.], [0., 8.]]), 0, 6)
+    cams = [dict(name="a", center=[5, 3, -10], R=np.eye(3)),
+            dict(name="b", center=[-3.1, 3, -20], R=np.eye(3))]
+    anchors = [dict(kind="window", bounds=[1, 2, 3, 4]),
+               dict(kind="window", bounds=[8, 2, 10, 4])]
+    proposals = [("window", np.array([4., 2., 6., 4.]), .7, 0, "one", []),
+                 ("window", np.array([4.9, 2., 6.9, 4.]), .6, 1, "two", [])]
+
+    def recover(offset, items=proposals, prior=anchors):
+        plane = _window_planes([building], np.eye(3), cams, {(0, 0): offset})[0, 0]
+        result = list(prior)
+        _recover_windows(items, cams, plane, result)
+        return result[len(prior):]
+
+    recovered, = recover(2)
+    assert recovered["plane_iou"] > .75
+    assert len(recovered["views"]) == 2
+    assert not recover(-2)
+    assert not recover(2, items=proposals[:1])
+    assert not recover(2, prior=anchors[:1])
+    assert not recover(2, prior=anchors + [recovered])
+    cams[1]["R"] = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
+    assert not recover(2)

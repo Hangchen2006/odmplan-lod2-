@@ -1977,6 +1977,15 @@ class MainWindow(QMainWindow):
                 return files[0]
         return None
 
+    def _refresh_texture_status_label(self):
+        if not self.texture_chk.isEnabled():
+            return
+        if self.viewer.has_texture():
+            self.stat_labels["texture"].setText("纹理已加载")
+        else:
+            reason = self.viewer.texture_error() or "GPU 上传未完成"
+            self.stat_labels["texture"].setText(f"纹理未加载：{reason[:80]}")
+
     def _load_viewer_data(self, run_dir: Path):
         data_path = run_dir / "viewer_data.npz"
         if not data_path.exists():
@@ -2027,15 +2036,18 @@ class MainWindow(QMainWindow):
             self.points_chk.setChecked(False)
             self.viewer.set_show_mesh(True)
             self.viewer.set_show_points(False)
-            # 尽量在当前上下文立刻上传，并把失败原因写到状态栏
-            try:
-                self.viewer.makeCurrent()
+            # --result can load before show(). initializeGL uploads the pending
+            # scene once the widget owns a context. Qt texture creation before
+            # that can cause a native access violation on Windows.
+            if self.viewer.isValid():
                 try:
-                    self.viewer.ensure_texture_uploaded()
-                finally:
-                    self.viewer.doneCurrent()
-            except Exception:
-                pass
+                    self.viewer.makeCurrent()
+                    try:
+                        self.viewer.ensure_texture_uploaded()
+                    finally:
+                        self.viewer.doneCurrent()
+                except Exception:
+                    pass
             self.viewer.update()
         else:
             # 无照片图集时（含 LOD2 标准色）仍显示网格顶点色，而不是只看点云
@@ -2092,6 +2104,9 @@ class MainWindow(QMainWindow):
                     self.stat_labels["texture"].setText(f"纹理 {max(tw, th)}")
                 except Exception:
                     self.stat_labels["texture"].setText("纹理 已生成")
+            elif not self.viewer.isValid():
+                self.stat_labels["texture"].setText("纹理加载中")
+                QTimer.singleShot(250, self._refresh_texture_status_label)
             else:
                 reason = (tex_err or "GPU 上传失败").strip()
                 # 截断过长路径/堆栈，状态栏只保留可读短句

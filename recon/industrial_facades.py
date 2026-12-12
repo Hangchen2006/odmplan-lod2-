@@ -33,7 +33,7 @@ def _camera_center(cam: dict) -> np.ndarray:
     return -np.asarray(cam["R"]).reshape(3, 3).T @ np.asarray(cam["t"])
 
 
-def _wall_offset(points, a, unit, length, base, height):
+def _wall_offset(points, a, unit, length, base, height, *, allow_inset=False):
     normal = np.array([unit[1], -unit[0]])
     delta = points[:, [0, 2]] - a
     u, depth = delta @ unit, delta @ normal
@@ -43,7 +43,7 @@ def _wall_offset(points, a, unit, length, base, height):
     peak = int(counts.argmax())
     offset = float((edges[peak] + edges[peak + 1]) * .5)
     support = section & (np.abs(depth - offset) < .30)
-    if offset < .5 or counts[peak] < max(80, 2.8 * counts.mean()):
+    if (abs(offset) if allow_inset else offset) < .5 or counts[peak] < max(80, 2.8 * counts.mean()):
         return None
     if np.ptp(np.percentile(u[support], [5, 95])) < .32 * length:
         return None
@@ -157,7 +157,77 @@ def _iou(a, b):
     return intersection / max(1e-6, np.prod(a[2:] - a[:2]) + np.prod(b[2:] - b[:2]) - intersection)
 
 
-def _confirm(views, raw, cameras):
+def _window_planes(buildings, rotation, cameras, offsets):
+    """Express each camera in wall-local coordinates for ray/plane intersection."""
+    centers = np.asarray([_camera_center(cam) for cam in cameras]) @ rotation.T
+    planes = {}
+    for edge, offset in offsets.items():
+        bi, ei = edge
+        building = buildings[bi]
+        ring = _ccw(np.asarray(building.footprint_xz))
+        unit = ring[(ei + 1) % len(ring)] - ring[ei]
+        unit = unit / np.linalg.norm(unit)
+        delta = centers[:, [0, 2]] - ring[ei]
+        normal = np.array([unit[1], 0., -unit[0]]) @ rotation
+        depth = delta @ [unit[1], -unit[0]]
+        # Opposite image margins of nadir photos can imitate a second row.
+        for j, camera in enumerate(cameras):
+            if -np.asarray(camera["R"]).reshape(3, 3)[2] @ normal < .25:
+                depth[j] = 0.
+        local = np.column_stack((delta @ unit, centers[:, 1] - building.ground_y))
+        planes[edge] = (offset, depth, local)
+    return planes
+
+
+def _on_plane(bounds, camera, plane):
+    offset, depth, local = plane
+    if depth[camera] <= abs(offset) + 1:
+        return None
+    rect = np.asarray(bounds).reshape(2, 2)
+    return (rect + (local[camera] - rect) * (offset / depth[camera])).ravel()
+
+
+def _recover_windows(items, cameras, plane, existing):
+    # Only compare detections, never extend a row into unobserved space.
+    anchors = np.asarray([row["bounds"] for row in existing if row["kind"] == "window"])
+    if len(anchors) < 2:
+        return
+    sizes = anchors[:, 2:] - anchors[:, :2]
+    proposals = []
+    for kind, bounds, score, camera, name, box in items:
+        if kind != "window" or score < .40:
+            continue
+        adjusted = _on_plane(bounds, camera, plane)
+        if adjusted is not None:
+            proposals.append((bounds, adjusted, camera, dict(
+                image=cameras[camera]["name"], score=score, tile=name, box_px=box)))
+    pairs = []
+    for i, (a, aa, j, first) in enumerate(proposals):
+        for b, bb, k, second in proposals[:i]:
+            if j == k or first["image"] == second["image"]:
+                continue
+            if np.linalg.norm(_camera_center(cameras[j]) - _camera_center(cameras[k])) < 2:
+                continue
+            overlap = _iou(aa, bb)
+            if overlap >= .65 and .25 <= _iou(a, b) < .44:
+                pairs.append((overlap, (a + b) / 2, [first, second]))
+    for overlap, merged, views in sorted(pairs, key=lambda pair: -pair[0]):
+        # A partially hidden pane can look like a narrow window from both
+        # cameras. Require comparable complete frames on the same floor.
+        size = merged[2:] - merged[:2]
+        similar = np.all(np.abs(sizes / size - 1) <= .25, axis=1)
+        level = np.abs(anchors[:, 1] - merged[1]) <= .25 * size[1]
+        if np.count_nonzero(similar & level) < 2:
+            continue
+        if any(np.all(np.minimum(merged[2:], row["bounds"][2:])
+                      > np.maximum(merged[:2], row["bounds"][:2]) - .025) for row in existing):
+            continue
+        # Keep geometry on the original envelope, like the primary detections.
+        existing.append(dict(kind="window", bounds=merged.tolist(), observed_bounds=merged.tolist(),
+                             views=views, plane_offset_m=plane[0], plane_iou=float(overlap)))
+
+
+def _confirm(views, raw, cameras, *, planes=None):
     candidates = defaultdict(list)
     for name, types in raw.items():
         edge, camera, u0, y1, du, dy, valid = views[name]
@@ -212,6 +282,8 @@ def _confirm(views, raw, cameras):
                                     "observed_bounds": observed, "views": [
                 {"image": cameras[j]["name"], "score": val[1], "tile": val[2], "box_px": val[3]}
                 for j, val in matches.items()]})
+        if planes and edge in planes:
+            _recover_windows(items, cameras, planes[edge], confirmed[edge])
     return dict(confirmed), candidates
 
 
@@ -228,6 +300,7 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
         directory = output if keep_views else Path(staging)
         views = _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, cancel)
         measured = {}
+        window_offsets = {}
         if points is not None:
             for bi, building in enumerate(buildings):
                 if building.kind != "building":
@@ -236,9 +309,12 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
                 for ei, (a, b) in enumerate(zip(ring, np.roll(ring, -1, axis=0))):
                     length = np.linalg.norm(b - a)
                     offset = _wall_offset(points, a, (b - a) / length, length,
-                                          building.ground_y, building.eaves_y - building.ground_y)
+                                          building.ground_y, building.eaves_y - building.ground_y,
+                                          allow_inset=True)
                     if offset is not None:
-                        measured[bi, ei] = offset
+                        window_offsets[bi, ei] = offset
+                        if offset > 0:
+                            measured[bi, ei] = offset
         if measured:
             views.update(_views(vertices, faces, buildings, rotation, cameras, image_dir,
                                 directory, cancel, measured=measured))
@@ -254,7 +330,10 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
         if result.returncode:
             raise RuntimeError(result.stderr[-1200:] or f"检测器退出码 {result.returncode}")
         raw = json.loads((directory / "detections.json").read_text(encoding="utf-8"))
-        openings, candidates = _confirm(views, raw, cameras)
+        planes = _window_planes(buildings, rotation, cameras, window_offsets)
+        openings, candidates = _confirm(views, raw, cameras, planes=planes)
+        recovered = sum("plane_iou" in row for rows in openings.values() for row in rows)
+        notify(f"工厂立面：实测墙面复核新增 {recovered} 扇双视角窗")
         payload = []
         for (bi, ei), rows in openings.items():
             if not rows:
