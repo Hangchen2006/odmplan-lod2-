@@ -1,37 +1,34 @@
-# odmplan — ODM 风格无人机影像三维重建
+# odmplan 无人机照片重建与规则化 LOD2 建筑
 
-> 输入一个 DJI 无人机影像文件夹，自动完成 **空三 → OpenMVS CUDA 稠密 → OpenMVS ReconstructMesh 网格 → 真实影像纹理 → 正射影像 / DSM → 质量报告**，
-> 并在内置 3D 查看器中浏览带门窗、道路、屋面细节的模型。
->
-> 引擎复用同级 `test` 工程已经验证过的 COLMAP 前端与 Open3D 实现；稠密用 **OpenMVS 2.4.0 CUDA** 的
-> `DensifyPointCloud`，网格用 `ReconstructMesh`，纹理继续用 COLMAP 4.2.1 的 `mesh_texturer`。
-> 参数体系、工程目录与成果命名对齐 [OpenDroneMap](https://www.opendronemap.org/)（`ODM-master`）。
+在 PyQt5 界面选择 DJI 原图目录，确认可见光选片数量和质量档，点击「开始」。程序用 COLMAP 做空三、OpenMVS 做稠密重建，默认按点云提取规则化建筑。热红外和缩略图不作为可见光几何输入。原图保留在原目录。
 
-![主界面](screenshots/01_main.png)
+## 安装和验证
 
----
+在 Windows x64、Python 3.12 的项目根目录执行以下 PowerShell 命令。使用虚拟环境解释器直接启动可以明确选择运行环境。
 
-## 1. 这个程序是什么
-
-`odmplan` 是一个 **PyQt5 桌面程序**，只做一件事：把 `三维建模/` 里的无人机照片变成可查看、可交付的三维成果。
-
-- **输入**：DJI 双光影像文件夹（`_V` 可见光参与几何，`_T` 热红外自动忽略）；
-- **输出**：稠密点云、OpenMVS 网格、**真实影像纹理模型（OBJ+MTL+PNG）**、3D Tiles、ODM 风格正射影像 / DSM GeoTIFF、PDF 质量报告；
-- **界面**：左侧参数、右侧带纹理 3D 模型 / 正射 / 影像总览，底部 7 阶段进度与日志；
-- **可复现**：每次运行写 `options.json`、`report.json`、`stats.json`，参数命名与 ODM 一致。
-
-当前默认数据集：
-
-```text
-D:\pycharm\PythonProject_SOFT\三维建模\
-├─ 正常图片\                                    143 张 _V 可见光（默认输入）
-└─ 三维建模 2026-10-23 15_10_10 (UTC+08)\       143 张 _V + 143 张 _T + MRK/NAV/RTK
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python -m pip install -r requirements.txt pytest
+.\.venv\Scripts\python -m pytest -q
+.\.venv\Scripts\python app.py
 ```
 
-两个目录都能直接选；程序按文件名与 XMP 波段自动区分可见光 / 热红外。
-**原始影像不复制、不移动**，成果写到 `odmplan/output/`。
+- Python 包之外还需要配置 [COLMAP 和 OpenMVS](tools/README.md)。本机使用 CUDA COLMAP 4.2.1 和 OpenMVS 2.4.0，分别放在 `tools/colmap-4.2.1-cuda` 和 `tools/openmvs-2.4.0-cuda`，需兼容的 NVIDIA 驱动。Git 不包含这些二进制包。PyTorch 可选回退只适用于支持该路径的模块。
+- 照片检门使用独立解释器。将 `ODMPLAN_DOOR_PYTHON` 设为已装 torch、ultralytics、transformers 的 python.exe 绝对路径。准备 `third_party/archivision_yolo/weights/best.pt` 以及该账户可离线加载的 `IDEA-Research/grounding-dino-tiny` 缓存。工厂立面检测使用 ArchiVision。缺失环境时查看运行日志，不应将示意门窗计作照片证据。
+- 默认测试仅收集 `tests/test_*.py`。运行目录、样例数据、模型权重和诊断脚本不随源码分发。
 
----
+## 输出和复核
+
+每次重建使用独立时间戳目录。打开「历史成果」选择包含 `viewer_data.npz` 的目录，或执行 `python app.py --result "成果目录"`。跨机器传递时保留整个目录，尤其是 OBJ 引用的 MTL 和贴图。检查 `pipeline.log`、`opensfm/sfm_summary.json`、`report.json`，以及实际生成的 OBJ、点云、正射、DSM、PDF 和启用的 3D Tiles。仅看到进度完成不足以证明所有导出均成功。
+
+- 默认 `mesh_style=lod2`。主楼、屋面附属结构和独立楼体由几何证据决定。详细几何见 `odm_texturing/model_detailed.obj`，另有照片模型时查看 `odm_texturing/photo_buildings/model_photo.obj`。
+- 工业立面按多视角确认独立窗和卷帘门。核对 `odm_texturing/facade_evidence/openings.json` 的墙面起终点、局部边框和来源视图。卷帘门另用点云估计的墙面整流。弱覆盖区不按对称关系补门。覆盖统计见 `photo_buildings/coverage.json`，覆盖比例不代表画面无遮挡或纹理正确。
+- 夜景开启增强或掩膜后，若有初始像对且固定 RTK 至少 10 张并占选片 80% 以上，程序自动使用局部 ENU 位置软约束，默认夜间标准差至少 1.5 米。显式强制先验时按配置分档。优先固定有 EXIF 先验的焦距。夜景自动约束分支要求固定解覆盖至少 90%、其中内点至少 90%、相机中心 RMSE 不超过 2 米。失败会重试，仍不通过则在稠密前停止。该残差来自参与建图的相机，不能替代独立控制点测量。
+- 复跑要保留原图哈希、选片清单、运行参数和软件版本。比较立面算法时固定同一份 `openmvs/dense.npz`、`dense_cameras.json` 和原图。重新空三可能改变局部墙线与窗数。
+
+## 兼容流程及历史参考
+
+下文的 ReconstructMesh、耗时、旧机器路径和预生成样例来自早期有机网格流程。默认 LOD2 使用上面的说明，仓库不附带示例成果。
 
 ## 2. 复用了哪些已有资源
 
@@ -292,7 +289,7 @@ drone_openmvs_mesh_demo/
 数据：`三维建模/正常图片`（143 张可见光，4032×3024，RTK 143 张）
 参数：标准预设，最多 **48 张**，OpenMVS CUDA 1000px，ReconstructMesh 50 万面，纹理 8192
 预生成成果：日间完整成果在父工程 `..\odmplan\output\openmvs_demo\drone_openmvs_mesh_demo/`；
-本副本的预生成成果是夜间 `output/night_demo/night_scene/`（“历史成果”可直接载入）。
+历史测试使用的成果是夜间 `output/night_demo/night_scene/`（“历史成果”可直接载入）。
 
 | 项目 | 结果 |
 |---|---|
@@ -342,7 +339,7 @@ drone_openmvs_mesh_demo/
 - **夜间自动 mask（过曝灯光 / 暗天空）**
 - **强制使用照片 RTK/GPS/姿态空间先验**
 
-任一增强或 mask 打开即启用夜间档案（`Settings.apply_night_profile()`）；先验不再被自动勾选，可单独开关便于对照排查。
+任一增强或 mask 打开即启用夜间档案（`Settings.apply_night_profile()`）；强制先验开关保持独立，满足上述固定解条件时另有自动软约束。
 
 处理链：
 
@@ -489,7 +486,7 @@ odmplan/
 
 ---
 
-## 14. 依赖
+## 14. 旧环境依赖记录
 
 - Python 3.12（`D:\anaconda\envs\pytorch\python.exe`）
 - 重建：`pycolmap 4.2.1`、`open3d 0.20`、`opencv 4.11`、`numpy`、`scipy`
@@ -501,3 +498,9 @@ odmplan/
 
 详见 `requirements.txt` 与 `check_env.py`。
 
+
+## 候选版本复跑
+
+Windows x64、CPython 3.12 可用 `python -m pip install -r requirements-win312.lock` 按本机验证环境的包版本安装，包括测试依赖。此清单不含 CUDA 工具和独立检测环境。使用 `python -m recon.job_runner job.json events.jsonl` 执行与界面相同的重建任务，job.json 使用 Settings 字段，复测时设置独立的 output_root、lod_door_debug_dir 和 reuse_mvs=false。保留每次事件日志。
+
+同一坐标系且楼栋和边编号一致时，可执行 `python tools/compare_facade_windows.py old/openings.json new/openings.json comparison.csv`。脚本把窗心换算到模型三维坐标，在同一面墙内按 1 米门限一对一匹配。索引从零开始，空列表示未配对。编号改变时先做墙面对应。

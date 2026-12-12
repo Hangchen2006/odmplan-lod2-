@@ -58,6 +58,8 @@ def _camera_dict(image, recon) -> dict:
 
 def _sfm_cache_key(image_dir: Path, image_names: list[str], settings) -> str:
     h = hashlib.sha1()
+    if getattr(settings, "night_mode", False):
+        h.update(b"night-rtk-pair-v1")
     h.update(str(Path(image_dir).resolve()).encode("utf-8", "replace"))
     for name in image_names:
         h.update(name.encode("utf-8", "replace"))
@@ -224,7 +226,10 @@ def _prepare_prior_positions(db_path: Path, std_m: float = 1.0, log=None,
         for p in priors:
             if not p.has_position():
                 continue
-            name = id_to_name.get(int(getattr(p, "image_id", -1)), "")
+            image_id = getattr(p, "image_id", None)
+            if image_id is None:
+                image_id = getattr(getattr(p, "corr_data_id", None), "id", -1)
+            name = id_to_name.get(int(image_id), "")
             meta = capture_by_name.get(name) or capture_by_name.get(Path(name).name)
             sig = _sigma_from_capture(meta, std_m, sigma_mode)
             sigmas.append(sig)
@@ -397,6 +402,20 @@ def _reconstruct_from_priors(pycolmap, db_path: Path, frame_dir: Path, workspace
     if int(recon.num_reg_images()) < 3 or int(recon.num_points3D()) < 30:
         return None
     return recon
+
+
+def _night_rtk_pair(settings, init_ids, metadata, count):
+    """Only pair seeding with extensive fixed RTK coverage warrants automatic priors."""
+    return bool(settings.night_mode and init_ids and
+                sum(str(m.get("rtk_flag")) == "50" for m in (metadata or []))
+                >= max(10, 0.8 * count))
+
+
+def _night_rtk_ok(fit, fixed_count):
+    """Reject partial flight strips even when their local residual is small."""
+    return bool(fit and fit["registered"] >= 0.9 * fixed_count
+                and math.isfinite(fit["camera_rmse"]) and fit["camera_rmse"] <= 2.0
+                and fit["inliers"] >= 0.90 * fit["registered"])
 
 
 def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
@@ -604,7 +623,9 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
 
     # 3) 增量式 SfM + 光束法平差
     prior_summary = {"changed": 0}
-    if bool(getattr(settings, "force_prior_position", False)):
+    explicit_prior = bool(getattr(settings, "force_prior_position", False))
+    night_pair = _night_rtk_pair(settings, init_ids, capture_metadata, len(images))
+    if explicit_prior or night_pair:
         cap_by_name = {}
         for row in (capture_metadata or []):
             if not isinstance(row, dict):
@@ -616,8 +637,12 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         prior_summary = _prepare_prior_positions(
             db, float(getattr(settings, "prior_position_std_m", 1.0)), log=log,
             sigma_mode=str(getattr(settings, "night_prior_sigma_mode", "fixed")
-                           if getattr(settings, "night_mode", False) else "fixed"),
+                           if settings.night_mode and explicit_prior else "fixed"),
             capture_by_name=cap_by_name)
+    if night_pair and prior_summary["changed"] < max(10, 0.8 * len(images)):
+        raise RuntimeError("夜景空三位置先验不足，无法核验 RTK 约束。")
+    if night_pair and log:
+        log(f"夜景 RTK 软约束 + 初始像对 {init_pair['image1']} / {init_pair['image2']}")
     if progress:
         progress(0.64, "增量式 SfM / 光束法平差")
     if log:
@@ -632,7 +657,7 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if log and fix_focal:
         log("影像 EXIF 有焦距先验：建图阶段固定焦距（避免焦距漂移）")
 
-    def build_opts(refine_focal: bool, force_pair: bool, relax: bool = False):
+    def build_opts(refine_focal: bool, force_pair: bool, relax: bool = False, seed=0):
         o = pycolmap.IncrementalPipelineOptions()
         o.num_threads = cpu
         o.multiple_models = False
@@ -662,28 +687,31 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         if relax:
             o.mapper.init_min_num_inliers = 40 if settings.night_mode else 60
         # 夜间/强制空间先验：WGS84 先验已转局部 ENU，作为位置软约束参与 BA
-        force_prior = bool(getattr(settings, "force_prior_position", False))
+        if night_pair:
+            o.random_seed = seed
+        force_prior = explicit_prior or night_pair
         o.use_prior_position = force_prior
         o.use_robust_loss_on_prior_position = force_prior
         if force_prior:
             o.prior_position_loss_scale = 1.0
         return o
 
-    def attempt(tag: str, refine_focal: bool, force_pair: bool):
+    def attempt(tag: str, refine_focal: bool, force_pair: bool, seed=0):
         root = workspace / f"_sfm_try_{tag}"
         if root.exists():
             shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=True)
         if log:
+            suffix = f"，随机种子={seed}" if night_pair else ""
             log(f"建图尝试 {tag}：焦距={'refine' if refine_focal else 'fixed'}，"
-                f"初始像对={'forced' if force_pair and init_ids else 'auto'}")
+                f"初始像对={'forced' if force_pair and init_ids else 'auto'}{suffix}")
         out = pycolmap.incremental_mapping(db, frame_dir, root,
-                                           build_opts(refine_focal, force_pair))
+                                           build_opts(refine_focal, force_pair, seed=seed))
         if not out:
             if log:
                 log(f"建图尝试 {tag} 无模型，放宽初始化门限再试")
             out = pycolmap.incremental_mapping(db, frame_dir, root,
-                                               build_opts(refine_focal, force_pair, relax=True))
+                                               build_opts(refine_focal, force_pair, relax=True, seed=seed))
         if not out:
             shutil.rmtree(root, ignore_errors=True)
             return None
@@ -696,8 +724,7 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         return r
 
     need = 0.5 * len(images) if image_mode else 0.0
-    force_prior = bool(getattr(settings, "force_prior_position", False))
-    use_forced = bool(init_ids) and not force_prior
+    use_forced = bool(init_ids) and (night_pair or not explicit_prior)
     recon = None
     if fix_focal:
         recon = attempt("fixed_pair" if use_forced else "fixed_auto",
@@ -705,16 +732,22 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if recon is None or recon.num_reg_images() < need:
         if cancel is not None and cancel.is_set():
             raise RuntimeError("用户取消")
-        alt = attempt("auto_fixed" if fix_focal else "auto_refine",
-                      refine_focal=not fix_focal, force_pair=False)
+        if night_pair and fix_focal:
+            alt = attempt("fixed_pair_alt", refine_focal=False, force_pair=True, seed=1)
+        else:
+            alt = attempt("auto_fixed" if fix_focal else "auto_refine",
+                          refine_focal=not fix_focal, force_pair=False)
         if alt is not None and (recon is None or alt.num_reg_images() > recon.num_reg_images()):
             recon = alt
     if recon is None or recon.num_reg_images() < need:
         if fix_focal:
             if cancel is not None and cancel.is_set():
                 raise RuntimeError("用户取消")
-            alt = attempt("refine_pair" if use_forced else "refine_auto",
-                          refine_focal=True, force_pair=use_forced)
+            if night_pair:
+                alt = attempt("fixed_auto", refine_focal=False, force_pair=False)
+            else:
+                alt = attempt("refine_pair" if use_forced else "refine_auto",
+                              refine_focal=True, force_pair=use_forced)
             if alt is not None and (recon is None or alt.num_reg_images() > recon.num_reg_images()):
                 recon = alt
     registered = int(recon.num_reg_images()) if recon is not None else 0
@@ -727,6 +760,8 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if registered < min_reg:
         raise RuntimeError(f"仅 {registered} 张成功注册，无法稳定重建。")
     if image_mode and registered < 0.5 * len(images):
+        if night_pair:
+            raise RuntimeError(f"夜景空三仅注册 {registered}/{len(images)} 张，未达到 50% 门限。")
         raise RuntimeError(
             f"空三只注册了 {registered}/{len(images)} 张影像，未达到 50% 门限。"
             "已尝试固定焦距、自动初始像对和放开焦距；请减少“最多影像”数量后重试。"
@@ -753,21 +788,27 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
                 return fit
 
             def poor_rtk(fit):
+                if night_pair:
+                    return not _night_rtk_ok(fit, len(fixed_rtk))
                 return (fit is not None and fit["camera_rmse"] > 2.0
                         and fit["inliers"] < 0.90 * fit["registered"])
 
             fit = check_rtk(recon)
             if poor_rtk(fit):
-                if log:
+                if log and fit is None:
+                    log("夜景空三 RTK 复核无法计算，自动重试建图")
+                elif log:
                     log(f"空三 RTK 复核：RMSE={fit['camera_rmse']:.2f}m，"
                         f"内点 {fit['inliers']}/{fit['registered']}，自动重试建图")
                 min_retry_reg = max(min_reg, 0.90 * registered)
                 retries = ([("rtk_retry_pair", True)] if use_forced else [])
+                if night_pair:
+                    retries.append(("rtk_retry_pair_alt", True))
                 retries.append(("rtk_retry_auto", False))
-                for tag, forced in retries:
+                for seed, (tag, forced) in enumerate(retries, 1):
                     if cancel is not None and cancel.is_set():
                         raise RuntimeError("用户取消")
-                    alternative = attempt(tag, refine_focal=not fix_focal, force_pair=forced)
+                    alternative = attempt(tag, refine_focal=not fix_focal, force_pair=forced, seed=seed)
                     if alternative is None or alternative.num_reg_images() < min_retry_reg:
                         continue
                     candidate = check_rtk(alternative)
@@ -776,16 +817,26 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
                             f"内点 {candidate['inliers']}/{candidate['registered']}")
                     if candidate is not None and not poor_rtk(candidate):
                         recon = alternative
+                        fit = candidate
                         registered = int(recon.num_reg_images())
                         break
                 else:
                     raise RuntimeError("空三 RTK 复核未通过：重试后仍无法确认相机位置，已在稠密重建前停止。")
+            if night_pair:
+                prior_summary["check"] = {k: fit[k] for k in ("camera_rmse", "inliers", "registered")}
+                if log:
+                    log(f"夜景空三 RTK 复核通过，RMSE={fit['camera_rmse']:.3f}m，"
+                        f"内点 {fit['inliers']}/{fit['registered']}")
         try:
             geo = dji.align_reconstruction_to_gps(recon, capture_metadata)
+            if night_pair and not geo.get("georeferenced"):
+                raise ValueError(geo.get("reason", "未生成地理配准"))
             if log and geo.get("georeferenced"):
                 log(f"RTK 对齐：scale={geo['scale']:.5f}，"
                     f"相机中心 RMSE={geo['camera_rmse']:.3f}m（{geo['registered']} 张）")
         except Exception as exc:
+            if night_pair:
+                raise RuntimeError("夜景空三 RTK 最终对齐失败") from exc
             if log:
                 log(f"RTK 对齐失败，保留 COLMAP 相对坐标：{exc}")
             geo = {"georeferenced": False, "reason": str(exc)}
