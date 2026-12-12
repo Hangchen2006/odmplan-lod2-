@@ -117,3 +117,32 @@ def test_recovery_requires_oblique_pair_on_measured_plane_and_two_full_frames():
     assert not recover(2, prior=anchors + [recovered])
     cams[1]["R"] = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
     assert not recover(2)
+
+
+@pytest.mark.parametrize("detail, observed", [(True, True), (False, True), (True, False)])
+def test_industrial_standard_model_only_frames_observed_windows(tmp_path, monkeypatch,
+                                                               detail, observed):
+    import json
+    from types import SimpleNamespace
+    from recon import industrial_facades, lod_buildings
+    from recon.config import Settings
+
+    building = _block(np.array([[0., 0.], [12., 0.], [12., 8.], [0., 8.]]), 0, 6)
+    settings = Settings(image_dir=tmp_path, output_root=tmp_path)
+    settings.lod_detail = detail
+    settings.lod_color_mode = "photo"  # Even a legacy setting must not enable an atlas.
+    dense = SimpleNamespace(points=np.zeros((600, 3)), cameras=[{}])
+    openings = {(0, 0): [{"kind": "window", "bounds": [3., 2., 5., 4.]},
+                         {"kind": "door", "bounds": [7., .05, 9., 3.]}]}
+    monkeypatch.setattr(industrial_facades, "detect_openings",
+                        lambda *a, **kw: openings if observed else {})
+    mesh = lod_buildings.run_mesh(SimpleNamespace(), tmp_path, dense, tmp_path,
+                                  settings, prepared_buildings=[building],
+                                  detect_prepared_openings=True)
+    meta = json.loads((tmp_path / "mesh_meta.json").read_text(encoding="utf8"))
+    counts = meta["face_types"]
+    assert counts.get("glass", 0) == counts.get("door", 0) == (2 if observed else 0)
+    assert counts.get("trim", 0) == (22 if observed and detail else 0)
+    assert mesh.uvs is None and "photo_export" not in meta
+    assert not (tmp_path / "photo_buildings").exists()
+    assert "map_Kd" not in (tmp_path / "model_detailed.mtl").read_text(encoding="utf8")

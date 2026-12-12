@@ -143,7 +143,8 @@ def _ccw(poly: np.ndarray) -> np.ndarray:
 
 
 def _window(mb: _DetailMesh, base: np.ndarray, ex: np.ndarray, ez: np.ndarray,
-            opt: DetailOptions, height: float, w: float | None = None) -> None:
+            opt: DetailOptions, height: float, w: float | None = None, *,
+            frame_only: bool = False) -> None:
     w = float(w) if w else opt.window_width
     fw = opt.frame_width
     fd = max(opt.frame_depth, opt.glass_inset + 0.02)
@@ -157,8 +158,9 @@ def _window(mb: _DetailMesh, base: np.ndarray, ex: np.ndarray, ez: np.ndarray,
     oh = height + 2.0 * fw
 
     # 玻璃略退进墙内
-    mb.quad([P(-w / 2, 0, gd), P(w / 2, 0, gd),
-             P(w / 2, height, gd), P(-w / 2, height, gd)], "glass", outward=ez)
+    if not frame_only:
+        mb.quad([P(-w / 2, 0, gd), P(w / 2, 0, gd),
+                 P(w / 2, height, gd), P(-w / 2, height, gd)], "glass", outward=ez)
 
     # 窗框：四边压条，位于玻璃外侧
     mb.quad([P(-ow / 2, 0, fd), P(ow / 2, 0, fd),

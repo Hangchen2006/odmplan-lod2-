@@ -747,16 +747,15 @@ class MainWindow(QMainWindow):
             "规则化建筑：墙竖直、屋顶拟合平面（LOD2）。\n"
             "宽幅点云有明确的厂房屋面、屋面凸起和独立邻楼时，自动重建这些体量。\n"
             "厂房立面仅建模经多张照片确认的门窗。\n"
-            "厂房另存照片贴图 OBJ，可在成果目录的 odm_texturing/photo_buildings 打开。\n"
-            "默认用标准色平涂（浅墙、深灰屋顶、灰绿地面），不自动加载照片图集。\n"
+            "规则化建筑统一使用标准色（浅墙、深灰屋顶、灰绿地面）。\n"
             "真实表面：OpenMVS/COLMAP 有机网格（原路径）。\n"
             "规则化失败时自动回退真实表面。")
         grid.addWidget(self.mesh_style_combo, 1, 1)
         self.detail_chk = QCheckBox("立面细节（楼层线 / 窗 / 女儿墙）")
         self.detail_chk.setChecked(True)
         self.detail_chk.setToolTip(
-            "仅规则化建筑 + 标准色：按层高生成窗框/玻璃、楼层线和墙裙。\n"
-            "默认开启。挑檐出挑和有厚度的女儿墙由主网格生成；这是规则网格示意，不是照片识别出的真实门窗。")
+            "普通建筑按层高生成立面细节，挑檐和女儿墙由主网格生成。\n"
+            "厂房仅为已确认的窗添加窗框和窗台。关闭后仍保留已确认的门窗。")
         grid.addWidget(self.detail_chk, 3, 0, 1, 2)
         self.win_source_combo = QComboBox()
         self.win_source_combo.addItems(["示意窗格（规则等距）", "照片检窗（实验）"])
@@ -1644,6 +1643,8 @@ class MainWindow(QMainWindow):
                 "lod2" if self.mesh_style_combo.currentIndex() == 0 else "organic")
         else:
             settings.mesh_style = "lod2"
+        if settings.mesh_style == "lod2":
+            settings.lod_color_mode = "standard"
         if hasattr(self, "detail_chk"):
             settings.lod_detail = bool(self.detail_chk.isChecked())
         if hasattr(self, "win_source_combo"):

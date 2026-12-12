@@ -14,7 +14,6 @@ import os
 import shutil
 import time
 import traceback
-from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -467,12 +466,11 @@ class ReconstructionPipeline:
                 prepared = None
                 if not (s.lod_manual_footprint or s.lod_manual_cuts or s.lod_shed_driveway_open):
                     prepared = detect_industrial_buildings(dense.points, log=self._log)
-                mesh_settings = s if prepared is None else replace(s, lod_detail=False)
                 mesh = lod_buildings.run_mesh(
-                    sfm_res, mvs_workspace, dense, tree.odm_texturing, mesh_settings,
+                    sfm_res, mvs_workspace, dense, tree.odm_texturing, s,
                     progress=lambda f, msg="": self._sub_progress(f, msg),
                     log=self._log, cancel=self.cancel, prepared_buildings=prepared,
-                    export_prepared_photos=prepared is not None)
+                    detect_prepared_openings=prepared is not None)
                 if mesh is not None:
                     lod2_done = True
                     mesh_error = ""

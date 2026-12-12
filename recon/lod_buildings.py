@@ -10459,6 +10459,7 @@ def build_mesh_from_buildings(buildings: list[Building],
                               settings: Settings | None = None, *,
                               use_default_envelope: bool = True,
                               wall_openings: dict | None = None,
+                              window_frames=None,
                               ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """挤出墙 + 屋顶三角网。平屋面带闭合挑檐和有厚度的女儿墙。返回 view-space V,F,N,face_types。"""
     verts: list[list[float]] = []
@@ -10543,6 +10544,11 @@ def build_mesh_from_buildings(buildings: list[Building],
             # Regularized reveal depth. The photos measure only the rectangle.
             panel = rim - 0.14 * outside
             add_quad(*panel, "door" if kind == "door" else "glass", outward=outside)
+            if window_frames is not None and kind == "window":
+                from .lod_detail import _window, DetailOptions
+                _window(window_frames, (rim[0] + rim[3]) / 2, horizontal, outside,
+                        DetailOptions(), height=float(rim[1, 1] - rim[0, 1]),
+                        w=float(np.linalg.norm(rim[3] - rim[0])), frame_only=True)
             center = panel.mean(axis=0)
             for i, j in zip(range(4), (1, 2, 3, 0)):
                 add_quad(rim[i], rim[j], panel[j], panel[i], "reveal", toward=center)
@@ -10834,7 +10840,7 @@ def _simple_uv_atlas(verts: np.ndarray, faces: np.ndarray
 def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
              settings: Settings, progress=None, log=None, cancel=None, *,
              prepared_buildings: list[Building] | None = None,
-             export_prepared_photos: bool = False,
+             detect_prepared_openings: bool = False,
              ) -> MeshResult | None:
     """规则化建筑网格入口，签名对齐 openmvs_mvs.run_mesh。"""
     t0 = time.time()
@@ -10865,29 +10871,33 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
     color_mode = color_mode.lower().strip()
     if color_mode not in ("standard", "photo", "ortho", "texture"):
         color_mode = "standard"
+    if prepared_buildings is not None:
+        color_mode = "standard"
     use_photo = color_mode in ("photo", "ortho", "texture")
 
     # view Y-up -> ENU for COLMAP texturer
     r_up = _rot_align_up(np.asarray(getattr(sfm, "up_vector", [0, 0, 1]), np.float64))
     V_enu = V_view @ r_up
     N_enu = N_view @ r_up if len(N_view) == len(V_view) else None
-    photo_export = None
-    if export_prepared_photos and prepared_buildings is not None:
-        from .lod2_ortho_tex import export_building_photo_obj
+    window_frames = None
+    if prepared_buildings is not None and detect_prepared_openings:
         from .config import resolve_image_dir
         cameras = list(getattr(dense, "cameras", None) or getattr(sfm, "cameras", None) or [])
         image_dir = resolve_image_dir(sfm, settings)
         if cameras and image_dir is not None:
             from .industrial_facades import detect_openings
-            occlusion_mesh = (V_enu, F)
             p(0.40, "LOD2：从独立照片确认工厂门窗")
             try:
                 openings = detect_openings(V_enu, F, buildings, r_up, cameras, image_dir,
                                            workspace / "facade_evidence", log=log, cancel=cancel,
                                            points=pts)
                 if any(openings.values()):
+                    from .lod_detail import _DetailMesh
+                    frames = _DetailMesh() if settings.lod_detail and not use_photo else None
                     V_view, F, N_view, face_types = build_mesh_from_buildings(
-                        buildings, settings, use_default_envelope=False, wall_openings=openings)
+                        buildings, settings, use_default_envelope=False, wall_openings=openings,
+                        window_frames=frames)
+                    window_frames = frames
                     V_enu = V_view @ r_up
                     N_enu = N_view @ r_up
                     _log(log, f"工厂立面网格：门 {np.count_nonzero(face_types == 'door') // 2} 扇，"
@@ -10896,18 +10906,8 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                 if cancel is not None and cancel.is_set():
                     raise
                 _log(log, f"工厂立面门窗未生成，保留基础几何：{exc}")
-            p(0.45, "LOD2：导出工厂照片贴图")
-            try:
-                photo_export = export_building_photo_obj(
-                    V_enu, F, cameras, image_dir, workspace / "photo_buildings",
-                    settings=settings, log=log, cancel=cancel,
-                    face_classes=face_types, occlusion_mesh=occlusion_mesh)
-            except Exception as exc:
-                if cancel is not None and cancel.is_set():
-                    raise
-                _log(log, f"LOD2 照片版未生成：{exc}")
         else:
-            _log(log, "LOD2 照片版未生成：缺少相机或影像目录")
+            _log(log, "工厂立面门窗跳过：缺少相机或影像目录")
 
     mesh_ply = mvs_workspace / "mesh_lod2.ply"
     _write_ply_enu(mesh_ply, V_enu, F, N_enu)
@@ -10923,7 +10923,13 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
     if not use_photo:
         # 默认标准色：加简单地面四边形，不生成/不加载照片图集
         from .lod_detail import DETAIL_FACE_COLORS, DetailOptions, build_detail_mesh
-        if bool(getattr(settings, "lod_detail", True)):
+        if window_frames is not None and window_frames.faces:
+            # Industrial glass already sits inside cutouts. Add only the frame and sill.
+            F = np.vstack([F, np.asarray(window_frames.faces, np.int32) + len(V_view)])
+            V_view = np.vstack([V_view, window_frames.verts])
+            face_types = np.concatenate([face_types, window_frames.types])
+            _log(log, f"工厂标准色：已为实测窗添加窗框和窗台，共 {len(window_frames.faces)} 面")
+        elif prepared_buildings is None and bool(getattr(settings, "lod_detail", True)):
             try:
                 _wsrc = str(getattr(settings, "lod_window_source", "demo")
                             or "demo").strip().lower()
@@ -11145,8 +11151,6 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         "has_ground_plane": False,
         "elapsed_sec": time.time() - t0,
     }
-    if photo_export is not None:
-        meta["photo_export"] = photo_export
     try:
         ft = np.asarray(face_types, dtype=object)
         meta["has_ground_plane"] = bool(

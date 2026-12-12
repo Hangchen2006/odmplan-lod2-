@@ -239,9 +239,9 @@ def remesh_lod2(cloud: Path, source_run: Path, output_root: Path,
         prepared = extract_primary_roof(dense_mesh.points,
                                         log=lambda m: _log(m, log_path),
                                         include_adjacent=adjacent_roof)
-        s.lod_detail = False
     mesh = lod.run_mesh(sfm, mvs_ws, dense_mesh, tex_ws, s,
-                       log=lambda m: _log(m, log_path), prepared_buildings=prepared)
+                       log=lambda m: _log(m, log_path), prepared_buildings=prepared,
+                       detect_prepared_openings=adjacent_roof)
     if mesh is None:
         raise RuntimeError("run_mesh 返回 None")
 

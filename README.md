@@ -21,8 +21,8 @@ py -3.12 -m venv .venv
 
 每次重建使用独立时间戳目录。打开「历史成果」选择包含 `viewer_data.npz` 的目录，或执行 `python app.py --result "成果目录"`。跨机器传递时保留整个目录，尤其是 OBJ 引用的 MTL 和贴图。检查 `pipeline.log`、`opensfm/sfm_summary.json`、`report.json`，以及实际生成的 OBJ、点云、正射、DSM、PDF 和启用的 3D Tiles。仅看到进度完成不足以证明所有导出均成功。
 
-- 默认 `mesh_style=lod2`。主楼、屋面附属结构和独立楼体由几何证据决定。详细几何见 `odm_texturing/model_detailed.obj`，另有照片模型时查看 `odm_texturing/photo_buildings/model_photo.obj`。
-- 工业立面按多视角确认独立窗和卷帘门。核对 `odm_texturing/facade_evidence/openings.json` 的墙面起终点、局部边框和来源视图。卷帘门另用点云估计的墙面整流。弱覆盖区不按对称关系补门。覆盖统计见 `photo_buildings/coverage.json`，覆盖比例不代表画面无遮挡或纹理正确。
+- GUI 默认 `mesh_style=lod2`。规则化建筑统一使用浅色墙面、深灰屋顶和深色玻璃。详细模型见 `odm_texturing/model_detailed.obj` 和同名 MTL，不另存照片贴图版。
+- 工业立面用多张照片确认独立窗和卷帘门，卷帘门另用点云估计的墙面整流。弱覆盖区不按对称关系补门窗。开启立面细节后，仅为已确认的窗添加标准窗框、中梃和窗台。可在 `odm_texturing/facade_evidence/openings.json` 核对墙面起终点、局部边框和来源视图。
 - 夜景开启增强或掩膜后，若有初始像对且固定 RTK 至少 10 张并占选片 80% 以上，程序自动使用局部 ENU 位置软约束，默认夜间标准差至少 1.5 米。显式强制先验时按配置分档。优先固定有 EXIF 先验的焦距。夜景自动约束分支要求固定解覆盖至少 90%、其中内点至少 90%、相机中心 RMSE 不超过 2 米。失败会重试，仍不通过则在稠密前停止。该残差来自参与建图的相机，不能替代独立控制点测量。
 - 复跑要保留原图哈希、选片清单、运行参数和软件版本。比较立面算法时固定同一份 `openmvs/dense.npz`、`dense_cameras.json` 和原图。重新空三可能改变局部墙线与窗数。
 
