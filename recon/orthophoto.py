@@ -503,7 +503,7 @@ def build_rasters_from_mesh(mesh: MeshResult, sfm, settings: Settings,
     verts_view = np.asarray(mesh.vertices, np.float64)
     faces = np.asarray(mesh.triangles, np.int32)
     uvs = np.asarray(mesh.uvs, np.float64)
-    uv_flip = bool(getattr(mesh, "uv_flip", True))
+    uv_flip = bool(getattr(mesh, "uv_flip", False))
     enu = _to_enu(verts_view, sfm.up_vector)
     try:
         tex_rgb = _load_texture_rgb(Path(mesh.texture_path))

@@ -11,6 +11,8 @@ PyQt5>=5.15
 PyOpenGL>=3.1
 pycolmap>=4.2
 open3d>=0.18
+shapely>=2.0
+mapbox_earcut>=2.0
 tifffile>=2024.1
 reportlab>=4.0
 

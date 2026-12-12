@@ -12,6 +12,19 @@ from PyQt5.QtCore import QPoint, Qt, QTimer
 from PyQt5.QtGui import QMatrix4x4, QSurfaceFormat, QVector3D
 from PyQt5.QtWidgets import QOpenGLWidget
 
+
+def _heal_mesh_normals(vertices, faces, normals):
+    """Upload-time cure: never feed all-zero normals into lighting shaders."""
+    try:
+        from .meshing import ensure_vertex_normals
+        return ensure_vertex_normals(vertices, faces, normals)
+    except Exception:
+        n = len(vertices) if vertices is not None else 0
+        if n <= 0:
+            return np.zeros((0, 3), np.float32)
+        return np.tile(np.array([0.0, 1.0, 0.0], np.float32), (n, 1))
+
+
 QT_OPENGL_AVAILABLE = True
 
 VERT_POINTS = """
@@ -114,7 +127,8 @@ void main() {
         float t = (vY - uYMin) / max(uYMax - uYMin, 1e-6);
         base = ramp(t);
     }
-    vec3 N = normalize(vNormal);
+    float nlen = length(vNormal);
+    vec3 N = nlen > 1e-6 ? vNormal / nlen : vec3(0.0, 1.0, 0.0);
     vec3 L = normalize(vec3(0.35, 0.82, 0.48));
     float ndl = abs(dot(N, L));
     float sky = 0.5 + 0.5 * clamp(N.y, -1.0, 1.0);
@@ -175,8 +189,9 @@ void main() {
     vec3 tex = texture(uTex, vUV).rgb;
     // 图集里未被任何相机看到的 UV 区域是黑的；用顶点色兜底，避免模型出现大片黑洞
     float lum = max(max(tex.r, tex.g), tex.b);
-    vec3 base = mix(tex, vColor, step(lum, 0.035));
-    vec3 N = normalize(vNormal);
+    vec3 base = mix(tex, vColor, step(lum, 0.06));
+    float nlen = length(vNormal);
+    vec3 N = nlen > 1e-6 ? vNormal / nlen : vec3(0.0, 1.0, 0.0);
     vec3 L = normalize(vec3(0.35, 0.82, 0.48));
     float ndl = abs(dot(N, L));
     float sky = 0.5 + 0.5 * clamp(N.y, -1.0, 1.0);
@@ -224,8 +239,10 @@ class GLViewer(QOpenGLWidget):
         self.setMouseTracking(True)
         self._points = np.zeros((0, 3), np.float32)
         self._point_colors = np.zeros((0, 3), np.float32)
+        self._points_n = np.zeros((0, 3), np.float32)
         self._scene_dirty = False
         self._mesh_v = np.zeros((0, 3), np.float32)
+        self._mesh_v_n = np.zeros((0, 3), np.float32)
         self._mesh_c = np.zeros((0, 3), np.float32)
         self._mesh_n = np.zeros((0, 3), np.float32)
         self._mesh_t = np.zeros((0, 3), np.int32)
@@ -234,9 +251,11 @@ class GLViewer(QOpenGLWidget):
         self._tex_id = 0
         self._gl_texture = None
         self._tex_dirty = False
+        self._texture_error = ""
         self._show_texture = True
         self._mesh_uv_flip = True
         self._cam_centers = np.zeros((0, 3), np.float32)
+        self._cam_centers_n = np.zeros((0, 3), np.float32)
         self._cam_forwards = np.zeros((0, 3), np.float32)
         self._cam_ups = np.zeros((0, 3), np.float32)
         self._center = np.zeros(3, np.float32)
@@ -311,6 +330,10 @@ class GLViewer(QOpenGLWidget):
         if new_tex != self._texture_path:
             self._texture_path = new_tex
             self._tex_dirty = True
+            self._texture_error = ""
+        elif new_tex is not None and (self._tex_id == 0 or self._tex_dirty):
+            # 同路径但上次 GPU 上传失败时，允许重新上传
+            self._tex_dirty = True
         if cameras is not None and len(cameras):
             self._cam_centers = np.asarray(cameras.get("centers", []), np.float32)
             self._cam_forwards = np.asarray(cameras.get("forwards", []), np.float32)
@@ -354,6 +377,9 @@ class GLViewer(QOpenGLWidget):
             self._center = np.zeros(3, np.float32)
             self._radius = 1.0
             self._y_min, self._y_max = -0.5, 0.5
+            self._points_n = np.zeros((0, 3), np.float32)
+            self._mesh_v_n = np.zeros((0, 3), np.float32)
+            self._cam_centers_n = np.zeros((0, 3), np.float32)
             return
         lo = np.percentile(basis, 2.0, axis=0)
         hi = np.percentile(basis, 98.0, axis=0)
@@ -395,8 +421,17 @@ class GLViewer(QOpenGLWidget):
                 "lines": _make_program(VERT_LINES, FRAG_LINES),
             }
             self._gl_ok = True
-            self._upload_scene()
-            self._scene_dirty = False
+            self._gl_error = ""
+            try:
+                self._upload_scene()
+                self._scene_dirty = False
+            except Exception as scene_exc:
+                # 着色器已就绪时，空场景/纹理上传失败不应永久关掉 GL
+                import traceback
+                traceback.print_exc()
+                self._scene_dirty = True
+                if self._texture_path is not None and not self._tex_id:
+                    self._texture_error = self._texture_error or str(scene_exc)
         except Exception as exc:
             self._gl_ok = False
             self._gl_error = str(exc)
@@ -481,9 +516,9 @@ class GLViewer(QOpenGLWidget):
         # mesh (indexed)
         if len(self._mesh_v_n) and len(self._mesh_t):
             n = len(self._mesh_v_n)
-            normals = self._mesh_n
+            normals = _heal_mesh_normals(self._mesh_v_n, self._mesh_t, self._mesh_n)
             if len(normals) != n:
-                normals = np.tile(np.array([0, 1, 0], np.float32), (n, 1))
+                normals = np.tile(np.array([0.0, 1.0, 0.0], np.float32), (n, 1))
             data = np.concatenate([self._mesh_v_n, self._mesh_c, normals], 1).astype(np.float32)
             self._mesh_vao = self._new_vao()
             self._mesh_vao.bind()
@@ -516,9 +551,9 @@ class GLViewer(QOpenGLWidget):
         if (len(self._mesh_uv) == len(self._mesh_v_n) and self._mesh_index_count
                 and self._texture_path is not None):
             n = len(self._mesh_v_n)
-            normals = self._mesh_n
+            normals = _heal_mesh_normals(self._mesh_v_n, self._mesh_t, self._mesh_n)
             if len(normals) != n:
-                normals = np.tile(np.array([0, 1, 0], np.float32), (n, 1))
+                normals = np.tile(np.array([0.0, 1.0, 0.0], np.float32), (n, 1))
             data = np.concatenate([self._mesh_v_n, self._mesh_uv, normals,
                                    self._mesh_c], 1).astype(np.float32)
             self._tex_vao = self._new_vao()
@@ -550,37 +585,139 @@ class GLViewer(QOpenGLWidget):
             if self._tex_id == 0 or self._tex_dirty:
                 try:
                     self._upload_texture()
-                except Exception:
+                except Exception as exc:
                     import traceback
                     traceback.print_exc()
                     self._tex_id = 0
+                    if not self._texture_error:
+                        self._texture_error = str(exc) or "GPU 上传失败"
         else:
             self._tex_index_count = 0
 
         self._build_lines()
 
+    def _max_texture_side(self) -> int:
+        """最长边上限：驱动 GL_MAX_TEXTURE_SIZE 与 4096 取较小者。"""
+        limit = 4096
+        try:
+            val = GL.glGetIntegerv(GL.GL_MAX_TEXTURE_SIZE)
+            if isinstance(val, (list, tuple)):
+                val = val[0]
+            gl_max = int(val)
+            if gl_max > 0:
+                limit = min(limit, gl_max)
+        except Exception:
+            pass
+        return max(64, limit)
+
+    def _load_texture_qimage(self):
+        """Pillow 读图 → RGBA → 最长边压到上限 → QImage(Format_RGBA8888)。"""
+        from PyQt5.QtGui import QImage
+        from PIL import Image as PILImage
+
+        path = Path(self._texture_path)
+        if not path.exists():
+            raise RuntimeError(f"文件不存在：{path.name}")
+        with PILImage.open(path) as im0:
+            im = im0.convert("RGBA")
+            src_w, src_h = im.size
+            if src_w < 1 or src_h < 1:
+                raise RuntimeError(f"纹理尺寸无效：{src_w}×{src_h}")
+            max_side = self._max_texture_side()
+            if max(src_w, src_h) > max_side:
+                scale = max_side / float(max(src_w, src_h))
+                nw = max(1, int(round(src_w * scale)))
+                nh = max(1, int(round(src_h * scale)))
+                resample = getattr(
+                    getattr(PILImage, "Resampling", PILImage),
+                    "LANCZOS",
+                    PILImage.LANCZOS,
+                )
+                im = im.resize((nw, nh), resample)
+            w, h = im.size
+            rgba = im.tobytes("raw", "RGBA")
+        qimg = QImage(rgba, w, h, w * 4, QImage.Format_RGBA8888)
+        if qimg.isNull():
+            raise RuntimeError("QImage 转换失败（空图）")
+        # 深拷贝，避免底层 buffer 被 Python GC 掉
+        qimg = qimg.copy()
+        if qimg.isNull() or qimg.width() < 1 or qimg.height() < 1:
+            raise RuntimeError("QImage copy 后为空")
+        return qimg
+
     def _upload_texture(self):
+        """Pillow 缩放 RGBA → QOpenGLTexture（不生成 mipmap）→ create/bind 后再取 textureId。"""
+        self._texture_error = ""
         if self._texture_path is None:
             self._tex_id = 0
+            self._texture_error = "无纹理路径"
             return
-        from PyQt5.QtGui import QImage, QOpenGLTexture
-        img = QImage(str(self._texture_path))
-        if img.isNull():
-            raise RuntimeError(f"无法读取纹理：{self._texture_path}")
-        img = img.convertToFormat(QImage.Format_RGB888)
+        from PyQt5.QtGui import QOpenGLTexture
+
+        try:
+            qimg = self._load_texture_qimage()
+        except Exception as exc:
+            self._tex_id = 0
+            self._texture_error = str(exc) or "读图失败"
+            raise
+
         if self._gl_texture is not None:
             try:
                 self._gl_texture.destroy()
             except Exception:
                 pass
-        tex = QOpenGLTexture(img)
-        tex.setMinificationFilter(QOpenGLTexture.LinearMipMapLinear)
+            self._gl_texture = None
+        self._tex_id = 0
+
+        w, h = qimg.width(), qimg.height()
+        tex = QOpenGLTexture(QOpenGLTexture.Target2D)
+        tex.setFormat(QOpenGLTexture.RGBA8_UNorm)
+        tex.setSize(w, h)
+        tex.setMipLevels(1)
+        tex.setAutoMipMapGenerationEnabled(False)
+        tex.setMinificationFilter(QOpenGLTexture.Linear)
         tex.setMagnificationFilter(QOpenGLTexture.Linear)
         tex.setWrapMode(QOpenGLTexture.ClampToEdge)
-        tex.generateMipMaps()
+        if not tex.create():
+            self._texture_error = "QOpenGLTexture.create() 失败"
+            raise RuntimeError(self._texture_error)
+        try:
+            try:
+                tex.setData(qimg, QOpenGLTexture.DontGenerateMipMaps)
+            except TypeError:
+                tex.setData(qimg)
+        except Exception as exc:
+            try:
+                tex.destroy()
+            except Exception:
+                pass
+            self._texture_error = f"setData 失败：{exc}"
+            raise RuntimeError(self._texture_error) from exc
+
+        tid = int(tex.textureId())
+        if tid <= 0:
+            try:
+                tex.destroy()
+            except Exception:
+                pass
+            self._texture_error = "textureId 为 0（未创建成功）"
+            raise RuntimeError(self._texture_error)
+
+        try:
+            tex.bind()
+            tex.release()
+        except Exception as exc:
+            try:
+                tex.destroy()
+            except Exception:
+                pass
+            self._texture_error = f"bind 失败：{exc}"
+            raise RuntimeError(self._texture_error) from exc
+
         self._gl_texture = tex
-        self._tex_id = int(tex.textureId()) or 1
+        self._tex_id = tid
         self._tex_dirty = False
+        self._texture_error = ""
 
     def _build_lines(self):
         # 相机轨迹与视锥
@@ -701,8 +838,13 @@ class GLViewer(QOpenGLWidget):
             try:
                 self._upload_scene()
                 self._scene_dirty = False
-            except Exception:
-                pass
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                self._scene_dirty = False
+                if self._texture_path is not None and not self._tex_id:
+                    if not self._texture_error:
+                        self._texture_error = f"场景上传失败：{exc}"
         mvp = self._mvp()
         dpr = self.devicePixelRatioF()
 
@@ -926,6 +1068,27 @@ class GLViewer(QOpenGLWidget):
 
     def has_texture(self) -> bool:
         return bool(self._tex_index_count and self._tex_id)
+
+    def texture_error(self) -> str:
+        """GPU 纹理上传失败原因；成功时为空串。"""
+        return str(self._texture_error or "")
+
+    def ensure_texture_uploaded(self) -> bool:
+        """在当前 GL 上下文中强制尝试上传纹理。成功返回 True。"""
+        if self._texture_path is None:
+            return False
+        if self._tex_id and not self._tex_dirty and self._gl_texture is not None:
+            return True
+        try:
+            self._upload_texture()
+            return bool(self._tex_id)
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            self._tex_id = 0
+            if not self._texture_error:
+                self._texture_error = str(exc) or "GPU 上传失败"
+            return False
 
     def has_points(self) -> bool:
         return self._point_count > 0

@@ -14,6 +14,7 @@ import os
 import shutil
 import time
 import traceback
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -24,11 +25,12 @@ from odmcompat import project as odm_project
 from odmcompat import report as odm_report
 from odmcompat.photo import utc_seconds
 
-from . import (b3dm, colmap_mvs, coverage_tips, dji, meshing, mvs, night,
+from . import (b3dm, colmap_mvs, coverage_tips, dji, lod_buildings, meshing, mvs, night,
                openmvs_mvs, orthophoto, sfm)
 from .config import (CaptureInfo, DenseResult, FrameSet, MeshResult,
                      PipelineResult, RasterResult, Settings, SfMResult)
 from .cuda_colmap import find_colmap
+from .large_roof import detect_industrial_buildings
 
 STAGES = [
     (0, "准备工程", "扫描 ODM 数据集与影像元数据"),
@@ -89,6 +91,57 @@ def _link_or_copy(src: Path, dst: Path) -> None:
             pass
 
 
+
+def write_viewer_data(run_dir: Path, dense: DenseResult,
+                      mesh: MeshResult | None = None) -> Path:
+    """写入 GUI 历史成果所需的 viewer_data.npz（含 mesh_uvs / mesh_uv_flip）。
+
+    完整 pipeline 与 LOD2 remesh 共用，避免只拷 OBJ/纹理却缺 UV 导致黑色线框。
+    """
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pts = np.asarray(dense.points, np.float32)
+    cols = np.asarray(dense.colors, np.uint8)
+    if len(pts) > 800_000:
+        rng = np.random.default_rng(7)
+        idx = rng.choice(len(pts), 800_000, replace=False)
+        pts, cols = pts[idx], cols[idx]
+    arrays: dict = {"points": pts, "point_colors": cols}
+    if mesh is not None and len(getattr(mesh, "triangles", [])) > 0:
+        arrays["mesh_vertices"] = np.asarray(mesh.vertices, np.float32)
+        arrays["mesh_triangles"] = np.asarray(mesh.triangles, np.int32)
+        arrays["mesh_colors"] = np.asarray(mesh.colors, np.uint8)
+        try:
+            from .meshing import ensure_vertex_normals
+            arrays["mesh_normals"] = ensure_vertex_normals(
+                mesh.vertices, mesh.triangles, getattr(mesh, "normals", None))
+        except Exception:
+            arrays["mesh_normals"] = np.asarray(mesh.normals, np.float32)
+        uv = getattr(mesh, "uvs", None)
+        if uv is not None and len(uv) == len(mesh.vertices):
+            arrays["mesh_uvs"] = np.asarray(uv, np.float32)
+            arrays["mesh_uv_flip"] = np.asarray(
+                [1 if getattr(mesh, "uv_flip", False) else 0], np.int32)
+    cams = list(getattr(dense, "cameras", None) or [])
+    if cams:
+        centers = np.asarray([c.get("center_aligned", c["center"]) for c in cams],
+                             np.float32)
+        forwards = np.asarray([c.get("forward_aligned", c.get("forward", [0, 0, 1.0]))
+                               for c in cams], np.float32)
+        ups = np.asarray([c.get("up_aligned", c.get("up", [0, -1.0, 0.0]))
+                          for c in cams], np.float32)
+    else:
+        centers = np.zeros((0, 3), np.float32)
+        forwards = np.zeros((0, 3), np.float32)
+        ups = np.zeros((0, 3), np.float32)
+    arrays["camera_centers"] = centers
+    arrays["camera_forwards"] = forwards
+    arrays["camera_ups"] = ups
+    out = run_dir / "viewer_data.npz"
+    np.savez_compressed(out, **arrays)
+    return out
+
+
 class ReconstructionPipeline:
     def __init__(self, settings: Settings, on_stage=None, on_progress=None,
                  on_log=None, cancel=None):
@@ -112,6 +165,9 @@ class ReconstructionPipeline:
         self.on_progress(int(round(total * 100)), message)
 
     def _log(self, msg: str):
+        if self.run_dir is not None:
+            with (self.run_dir / "pipeline.log").open("a", encoding="utf-8") as f:
+                f.write(msg + "\n")
         self.on_log(msg)
 
     def _check_cancel(self):
@@ -400,7 +456,37 @@ class ReconstructionPipeline:
         use_colmap_mesh = bool((use_openmvs or use_colmap_mvs)
                                and find_colmap(s.colmap_exe or ""))
         use_openmvs_mesh = bool(use_openmvs and s.openmvs_mesh and s.texture_mesh)
-        if s.run_mesh and dense.point_count >= 1500:
+        mesh_style = str(getattr(s, "mesh_style", "lod2") or "lod2").lower().strip()
+        if mesh_style not in ("organic", "lod2"):
+            mesh_style = "lod2"
+        lod2_done = False
+        if s.run_mesh and dense.point_count >= 1500 and mesh_style == "lod2":
+            self._stage(4, "表面网格", "规则化建筑（LOD2）")
+            self._log("步骤 4/7 · 网格化（规则化建筑 LOD2）")
+            try:
+                prepared = None
+                if not (s.lod_manual_footprint or s.lod_manual_cuts or s.lod_shed_driveway_open):
+                    prepared = detect_industrial_buildings(dense.points, log=self._log)
+                mesh_settings = s if prepared is None else replace(s, lod_detail=False)
+                mesh = lod_buildings.run_mesh(
+                    sfm_res, mvs_workspace, dense, tree.odm_texturing, mesh_settings,
+                    progress=lambda f, msg="": self._sub_progress(f, msg),
+                    log=self._log, cancel=self.cancel, prepared_buildings=prepared,
+                    export_prepared_photos=prepared is not None)
+                if mesh is not None:
+                    lod2_done = True
+                    mesh_error = ""
+                else:
+                    mesh_error = "规则化建筑未检出有效足迹/网格"
+                    self._log("规则化建筑返回空，回退真实表面路径")
+            except Exception as exc:
+                mesh_error = str(exc)
+                self._log(f"规则化建筑失败，回退真实表面：{exc}")
+                mesh = None
+                if self.cancel is not None and self.cancel.is_set():
+                    raise
+            self._check_cancel()
+        if s.run_mesh and dense.point_count >= 1500 and not lod2_done:
             textured = bool((use_colmap_mesh or use_openmvs_mesh) and s.texture_mesh)
             self._stage(4, "表面网格",
                         ("OpenMVS ReconstructMesh + COLMAP 纹理" if use_openmvs_mesh
@@ -428,6 +514,8 @@ class ReconstructionPipeline:
                         log=self._log, cancel=self.cancel)
                 if mesh is None:
                     mesh_error = "输入点云不足以形成封闭表面"
+                else:
+                    mesh_error = ""
             except Exception as exc:
                 mesh_error = str(exc)
                 self._log(f"网格生成失败：{exc}")
@@ -453,7 +541,7 @@ class ReconstructionPipeline:
                     except Exception as exc2:
                         self._log(f"Open3D 网格回退也失败：{exc2}")
             self._check_cancel()
-        else:
+        elif not (s.run_mesh and dense.point_count >= 1500):
             self._log("跳过网格阶段。")
         stage_sec["mesh"] = time.time() - t0
         if (use_colmap_mesh or use_openmvs_mesh) and mesh is not None and not mesh_error:
@@ -628,33 +716,7 @@ class ReconstructionPipeline:
 
     def _export_view(self, sfm_res: SfMResult, dense: DenseResult,
                      mesh: MeshResult | None) -> None:
-        pts = np.asarray(dense.points, np.float32)
-        cols = np.asarray(dense.colors, np.uint8)
-        if len(pts) > 800_000:
-            rng = np.random.default_rng(7)
-            idx = rng.choice(len(pts), 800_000, replace=False)
-            pts, cols = pts[idx], cols[idx]
-        arrays = {"points": pts, "point_colors": cols}
-        if mesh is not None and len(mesh.triangles) > 0:
-            arrays["mesh_vertices"] = np.asarray(mesh.vertices, np.float32)
-            arrays["mesh_triangles"] = np.asarray(mesh.triangles, np.int32)
-            arrays["mesh_colors"] = np.asarray(mesh.colors, np.uint8)
-            arrays["mesh_normals"] = np.asarray(mesh.normals, np.float32)
-            uv = getattr(mesh, "uvs", None)
-            if uv is not None and len(uv) == len(mesh.vertices):
-                arrays["mesh_uvs"] = np.asarray(uv, np.float32)
-                arrays["mesh_uv_flip"] = np.asarray(
-                    [1 if getattr(mesh, "uv_flip", True) else 0], np.int32)
-        centers = np.asarray([c.get("center_aligned", c["center"]) for c in dense.cameras],
-                             np.float32)
-        forwards = np.asarray([c.get("forward_aligned", c.get("forward", [0, 0, 1.0]))
-                               for c in dense.cameras], np.float32)
-        ups = np.asarray([c.get("up_aligned", c.get("up", [0, -1.0, 0.0]))
-                          for c in dense.cameras], np.float32)
-        arrays["camera_centers"] = centers
-        arrays["camera_forwards"] = forwards
-        arrays["camera_ups"] = ups
-        np.savez_compressed(self.run_dir / "viewer_data.npz", **arrays)
+        write_viewer_data(self.run_dir, dense, mesh)
 
     def _link_products(self, tree: odm_project.ProjectTree) -> None:
         """把主要成果链接到根目录，兼容 test 工程的查看/打开习惯。"""

@@ -355,6 +355,63 @@ def cleanup_workspace(workspace: Path, log=None) -> None:
         log("已清理 MVS 临时工作区（去畸变影像 / 深度图 / OpenMVS 中间点云）")
 
 
+
+def choose_uv_flip(uvs, texture: Path | None, faces=None) -> bool:
+    """为查看器选择是否翻转 V。
+
+    COLMAP mesh_texturer 写入 PLY 的 UV 原点在左上（与 PNG/QImage 一致）；
+    本查看器用 QImage 上传纹理时 V=0 也在顶部，因此通常 **不需要** flip。
+    若图集包装或驱动导致例外，则用双路径采样选平均亮度更高、近黑更少的一侧。
+    """
+    if uvs is None or texture is None:
+        return False
+    texture = Path(texture)
+    if not texture.exists():
+        return False
+    try:
+        from PIL import Image
+        import numpy as np
+        uv = np.asarray(uvs, np.float64)
+        if uv.ndim != 2 or uv.shape[1] != 2 or len(uv) == 0:
+            return False
+        with Image.open(texture) as im:
+            arr = np.asarray(im.convert("RGB"))
+        h, w = arr.shape[:2]
+        if h < 2 or w < 2:
+            return False
+        # 顶点 + 面心（若有）一起评估
+        samples = [uv]
+        if faces is not None:
+            f = np.asarray(faces)
+            if f.ndim == 2 and f.shape[1] >= 3 and len(f):
+                samples.append(uv[f[:, :3]].mean(axis=1))
+        pts = np.concatenate(samples, axis=0)
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if len(pts) == 0:
+            return False
+
+        def score(flip: bool) -> tuple[float, float]:
+            u = np.clip(pts[:, 0], 0.0, 1.0)
+            v = np.clip(pts[:, 1], 0.0, 1.0)
+            if flip:
+                v = 1.0 - v
+            xs = np.clip((u * (w - 1)).astype(np.int32), 0, w - 1)
+            ys = np.clip((v * (h - 1)).astype(np.int32), 0, h - 1)
+            pix = arr[ys, xs].astype(np.float64)
+            mean = float(pix.mean())
+            black = float((pix.max(axis=1) < 20).mean())
+            # 更高 mean、更低 black 更好
+            return mean - 80.0 * black, mean
+
+        s0, m0 = score(False)
+        s1, m1 = score(True)
+        # 明显更好才选 flip；默认 False（PLY 左上）
+        if s1 > s0 + 5.0:
+            return True
+        return False
+    except Exception:
+        return False
+
 def prepare_texture(texture: Path, max_size: int = 4096, log=None) -> None:
     """缩放到可控尺寸，并用最近有效纹理填补图集黑边/透明边。"""
     texture = Path(texture)
@@ -784,7 +841,8 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         uvs = data.get("uvs")
     if faces.size and int(faces.max()) >= len(verts_enu):
         faces = faces[faces.max(1) < len(verts_enu)]
-    if normals is None or len(normals) != len(verts_enu):
+    if (normals is None or len(normals) != len(verts_enu)
+            or not np.any(np.abs(normals) > 1e-8)):
         # 纹理 PLY 不写法线，用网格几何重新计算（查看器需要法线做轻微明暗）
         try:
             import open3d as o3d

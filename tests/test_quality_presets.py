@@ -22,7 +22,8 @@ class QualityPresetTests(unittest.TestCase):
         self.assertEqual(s.mvs_max_image_size, 800)
         self.assertEqual(s.texture_image_size, 2000)
         self.assertLessEqual(s.texture_max_size, 3072)
-        self.assertEqual(s.openmvs_resolution_level, 1)
+        # 稠密三项已收进共享基线（全预设 resolution-level=0），fast 不再单独调回 1
+        self.assertEqual(s.openmvs_resolution_level, 0)
         self.assertEqual(s.texture_scale_factor, 1.0)
 
     def test_standard_sharper_openmvs_texture(self):

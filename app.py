@@ -99,6 +99,44 @@ VERSION = _app_version()
 STAGE_TITLES = ["准备", "筛选", "空三", "稠密", "网格", "正射", "导出"]
 WEIGHTS = [0.03, 0.05, 0.18, 0.44, 0.19, 0.06, 0.05]
 DEFAULT_OUTPUT = ROOT / "output"
+
+def _resolve_output_root(path, *, prefer_project_default: bool = False) -> Path:
+    """Normalize output dir relative to project ROOT, never process cwd.
+
+    prefer_project_default=True (settings restore): if the saved path is outside
+    this project ROOT, fall back to ROOT/output so leftover QSettings from an old
+    copy under Downloads cannot hijack writes.
+    """
+    default = (ROOT / "output").resolve()
+    if path is None or str(path).strip() == "":
+        default.mkdir(parents=True, exist_ok=True)
+        return default
+    p = Path(str(path))
+    if not p.is_absolute():
+        p = (ROOT / p).resolve()
+    else:
+        try:
+            p = p.resolve()
+        except OSError:
+            default.mkdir(parents=True, exist_ok=True)
+            return default
+    if prefer_project_default:
+        try:
+            p.relative_to(ROOT.resolve())
+        except ValueError:
+            default.mkdir(parents=True, exist_ok=True)
+            return default
+    try:
+        if p.exists() and p.is_dir():
+            return p
+        if p == default or default in p.parents or p.parent == ROOT.resolve():
+            p.mkdir(parents=True, exist_ok=True)
+            return p
+    except OSError:
+        pass
+    default.mkdir(parents=True, exist_ok=True)
+    return default
+
 CACHE_DIR = ROOT / ".odmplan_cache"
 
 
@@ -530,7 +568,7 @@ class MainWindow(QMainWindow):
         self.photos: list = []
         self.visible_meta: list[dict] = []
         self._preview_busy = False
-        self.output_root = DEFAULT_OUTPUT
+        self.output_root = _resolve_output_root(DEFAULT_OUTPUT)
         self.output_root.mkdir(parents=True, exist_ok=True)
         self.current_run: Path | None = None
         self.worker: Worker | None = None
@@ -701,14 +739,53 @@ class MainWindow(QMainWindow):
             "走精细 OpenMVS。立面糊再加倾斜带，不要先猛加正射张数。")
         self.quality_combo.currentIndexChanged.connect(self._quality_changed)
         grid.addWidget(self.quality_combo, 0, 1)
-        grid.addWidget(self._label("最多影像"), 1, 0)
+        grid.addWidget(self._label("模型形态"), 1, 0)
+        self.mesh_style_combo = QComboBox()
+        self.mesh_style_combo.addItems(["规则化建筑", "真实表面"])
+        self.mesh_style_combo.setCurrentIndex(0)
+        self.mesh_style_combo.setToolTip(
+            "规则化建筑：墙竖直、屋顶拟合平面（LOD2）。\n"
+            "宽幅点云有明确的厂房屋面、屋面凸起和独立邻楼时，自动重建这些体量。\n"
+            "厂房立面仅建模经多张照片确认的门窗。\n"
+            "厂房另存照片贴图 OBJ，可在成果目录的 odm_texturing/photo_buildings 打开。\n"
+            "默认用标准色平涂（浅墙、深灰屋顶、灰绿地面），不自动加载照片图集。\n"
+            "真实表面：OpenMVS/COLMAP 有机网格（原路径）。\n"
+            "规则化失败时自动回退真实表面。")
+        grid.addWidget(self.mesh_style_combo, 1, 1)
+        self.detail_chk = QCheckBox("立面细节（楼层线 / 窗 / 女儿墙）")
+        self.detail_chk.setChecked(True)
+        self.detail_chk.setToolTip(
+            "仅规则化建筑 + 标准色：按层高生成窗框/玻璃、楼层线和墙裙。\n"
+            "默认开启。挑檐出挑和有厚度的女儿墙由主网格生成；这是规则网格示意，不是照片识别出的真实门窗。")
+        grid.addWidget(self.detail_chk, 3, 0, 1, 2)
+        self.win_source_combo = QComboBox()
+        self.win_source_combo.addItems(["示意窗格（规则等距）", "照片检窗（实验）"])
+        self.win_source_combo.setToolTip(
+            "示意窗格：按层高/开间生成等距窗，稳定、不依赖外部模型。\n"
+            "照片检窗：先把每面墙整流成正立面图，用 win_det_heatmaps 的\n"
+            "ResNet18 权重找窗四角，再映回墙面。需要单独的三方推理环境；\n"
+            "环境缺失、无 CUDA 或一个窗都没检出时自动回退示意窗格。")
+        grid.addWidget(self.win_source_combo, 4, 0, 1, 2)
+        self.door_source_combo = QComboBox()
+        self.door_source_combo.addItems(["示意门", "照片检门（高置信正门）"])
+        self.door_source_combo.setCurrentIndex(1)   # 默认照片检门（一键即走照片门）
+        self.door_source_combo.setToolTip(
+            "示意门：只摆规则门，稳定、不依赖外部模型；没有检测结果的楼仍在入口边放一扇。\n"
+            "照片检门：每面墙整流成正立面图，用 ArchiVision(YOLOv8-seg) 与\n"
+            "Grounding DINO 各检一遍。同一栋楼可以在多条外墙上有门：\n"
+            "· 两种方法都框住、完整竖框、贴地、分数都够高的正门 → 照片门\n"
+            "· 两法共识但分数偏低/被遮挡扩展，或单方法但扩展过的开口 → 按候选位置摆示意门\n"
+            "· 检不到或判定不是门的立面不摆门，不编造\n"
+            "环境缺失、无 CUDA 或没有任何结果时，整栋回退到入口边示意门。")
+        grid.addWidget(self.door_source_combo, 5, 0, 1, 2)
+        grid.addWidget(self._label("最多影像"), 2, 0)
         self.image_spin = QSpinBox()
         self.image_spin.setRange(6, 500)
         self.image_spin.setSingleStep(4)
         self.image_spin.setValue(80)
         self.image_spin.setSuffix(" 张")
         self.image_spin.valueChanged.connect(self._on_image_spin_changed)
-        grid.addWidget(self.image_spin, 1, 1)
+        grid.addWidget(self.image_spin, 2, 1)
         card2.layout().addLayout(grid)
 
         # 高级参数默认折叠，避免侧栏过长
@@ -948,7 +1025,10 @@ class MainWindow(QMainWindow):
         bar.addWidget(self.wire_chk)
         self.texture_chk = QCheckBox("纹理")
         self.texture_chk.setChecked(True)
-        self.texture_chk.setToolTip("显示 COLMAP mesh_texturer 生成的照片纹理")
+        self.texture_chk.setToolTip(
+            "显示已有的照片正射/图集纹理。\n"
+            "规则化建筑默认是标准色平涂，不自动打开照片纹理；\n"
+            "仅当成果里已有图集时才能勾选。")
         self.texture_chk.setEnabled(False)
         self.texture_chk.toggled.connect(lambda v: self.viewer.set_show_texture(v))
         bar.addWidget(self.texture_chk)
@@ -1210,14 +1290,42 @@ class MainWindow(QMainWindow):
         if geo:
             self.restoreGeometry(geo)
         out = s.value("output_root")
-        if out:
-            self.output_root = Path(out)
+        self.output_root = _resolve_output_root(out, prefer_project_default=True)
+        self.output_root.mkdir(parents=True, exist_ok=True)
+        if hasattr(self, "out_edit"):
             self.out_edit.setText(str(self.output_root))
+            self.out_edit.setToolTip(str(self.output_root))
         last = s.value("last_source", "")
         if last and Path(last).is_dir():
             self.image_dir = Path(last)
         else:
             self.image_dir = default_image_dir()
+        ms = str(s.value("mesh_style", "lod2") or "lod2")
+        if hasattr(self, "mesh_style_combo"):
+            self.mesh_style_combo.setCurrentIndex(0 if ms == "lod2" else 1)
+        if hasattr(self, "detail_chk"):
+            # QSettings 无记录时默认开启立面细节
+            raw = s.value("lod_detail")
+            if raw is None:
+                self.detail_chk.setChecked(True)
+            else:
+                detail = str(raw).strip().lower()
+                self.detail_chk.setChecked(detail not in ("false", "0", "no", "off"))
+        if hasattr(self, "win_source_combo"):
+            # 默认保持示意窗；照片检窗要用户显式切过去
+            wsrc = str(s.value("lod_window_source", "demo") or "demo").strip().lower()
+            self.win_source_combo.setCurrentIndex(1 if wsrc == "photo" else 0)
+        if hasattr(self, "door_source_combo"):
+            # 门源默认照片检门；老版本存过 demo 的做一次性迁移（之后仍按用户选择）
+            dsrc = str(s.value("lod_door_source", "") or "").strip().lower()
+            migrated = str(s.value("lod_door_source_migrated", "") or "").strip()
+            if not migrated:
+                dsrc = "photo"
+                s.setValue("lod_door_source", "photo")
+                s.setValue("lod_door_source_migrated", "1")
+            elif not dsrc:
+                dsrc = "photo"
+            self.door_source_combo.setCurrentIndex(1 if dsrc == "photo" else 0)
         if self.image_dir and self.image_dir.is_dir():
             QTimer.singleShot(120, lambda: self.load_images(self.image_dir, silent=True))
 
@@ -1248,7 +1356,18 @@ class MainWindow(QMainWindow):
         s = QSettings(APP_NAME, APP_NAME)
         s.setValue("geometry", self.saveGeometry())
         s.setValue("last_source", str(self.image_dir) if self.image_dir else "")
-        s.setValue("output_root", str(self.output_root))
+        s.setValue("output_root", str(_resolve_output_root(self.output_root)))
+        if hasattr(self, "mesh_style_combo"):
+            s.setValue("mesh_style",
+                       "lod2" if self.mesh_style_combo.currentIndex() == 0 else "organic")
+        if hasattr(self, "detail_chk"):
+            s.setValue("lod_detail", bool(self.detail_chk.isChecked()))
+        if hasattr(self, "win_source_combo"):
+            s.setValue("lod_window_source",
+                       "photo" if self.win_source_combo.currentIndex() == 1 else "demo")
+        if hasattr(self, "door_source_combo"):
+            s.setValue("lod_door_source",
+                       "photo" if self.door_source_combo.currentIndex() == 1 else "demo")
 
     # ------------------------------------------------------------------
     def load_images(self, folder: str | Path, silent: bool = False):
@@ -1312,7 +1431,8 @@ class MainWindow(QMainWindow):
     def choose_output(self):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录", str(self.output_root))
         if d:
-            self.output_root = Path(d)
+            self.output_root = _resolve_output_root(d)
+            self.output_root.mkdir(parents=True, exist_ok=True)
             self.out_edit.setText(str(self.output_root))
             self.out_edit.setCursorPosition(0)
             self.out_edit.setToolTip(str(self.output_root))
@@ -1508,6 +1628,9 @@ class MainWindow(QMainWindow):
         if not self.image_dir or not self.image_dir.is_dir():
             return None
         quality = self._quality_key()
+        self.output_root = _resolve_output_root(self.output_root)
+        if hasattr(self, "out_edit"):
+            self.out_edit.setText(str(self.output_root))
         settings = Settings.for_images(
             self.image_dir, self.output_root,
             max_images=int(self.image_spin.value()),
@@ -1516,6 +1639,21 @@ class MainWindow(QMainWindow):
             run_mesh=True,
         )
         settings.max_mesh_faces = int(self.mesh_size_spin.value())
+        if hasattr(self, "mesh_style_combo"):
+            settings.mesh_style = (
+                "lod2" if self.mesh_style_combo.currentIndex() == 0 else "organic")
+        else:
+            settings.mesh_style = "lod2"
+        if hasattr(self, "detail_chk"):
+            settings.lod_detail = bool(self.detail_chk.isChecked())
+        if hasattr(self, "win_source_combo"):
+            settings.lod_window_source = (
+                "photo" if self.win_source_combo.currentIndex() == 1 else "demo")
+            settings.lod_detect_windows = settings.lod_window_source == "photo"
+        if hasattr(self, "door_source_combo"):
+            settings.lod_door_source = (
+                "photo" if self.door_source_combo.currentIndex() == 1 else "demo")
+            settings.lod_detect_doors = settings.lod_door_source == "photo"
         settings.ortho_resolution_cm = float(self.ortho_spin.value())
         settings.dem_resolution_cm = float(self.dem_spin.value())
         night_deblur = bool(self.night_deblur_check.isChecked())
@@ -1591,7 +1729,7 @@ class MainWindow(QMainWindow):
                     return
         self._running = True
         self._reset_run_ui()
-        for w in (self.choose_btn, self.quality_combo, self.image_spin,
+        for w in (self.choose_btn, self.quality_combo, self.mesh_style_combo, self.image_spin,
                   self.mesh_size_spin, self.ortho_spin, self.dem_spin, self.gpu_check,
                   self.cuda_sfm_check, self.b3dm_check, self.out_browse,
                   self.night_deblur_check, self.night_mask_check, self.prior_check):
@@ -1804,7 +1942,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(80, self.close)
 
     def _restore_controls(self):
-        for w in (self.choose_btn, self.quality_combo, self.image_spin,
+        for w in (self.choose_btn, self.quality_combo, self.mesh_style_combo, self.image_spin,
                   self.mesh_size_spin, self.ortho_spin, self.dem_spin,
                   self.b3dm_check, self.out_browse,
                   self.night_deblur_check, self.night_mask_check, self.prior_check):
@@ -1831,7 +1969,8 @@ class MainWindow(QMainWindow):
                 return p
         for pat in ("odm_texturing/*_texture.png", "odm_texturing/*_texture.jpg",
                     "odm_texturing/textured/*.png", "odm_texturing/textured/*.jpg",
-                    "odm_texturing/*.png"):
+                    "odm_texturing/*.png",
+                    "model_textured_texture.png", "*_texture.png", "*_texture.jpg"):
             files = sorted(Path(run_dir).glob(pat),
                            key=lambda q: q.stat().st_size, reverse=True)
             if files:
@@ -1876,6 +2015,7 @@ class MainWindow(QMainWindow):
                               mesh_uvs=muv if has_tex else None,
                               mesh_texture=texture if has_tex else None,
                               mesh_uv_flip=mflip)
+        # 数据侧有 UV+纹理文件时就允许勾选；GPU 失败也保留控件，便于用户重试查看
         self.mesh_vis_chk.setEnabled(has_mesh)
         self.wire_chk.setEnabled(has_mesh)
         self.texture_chk.setEnabled(has_tex)
@@ -1887,11 +2027,28 @@ class MainWindow(QMainWindow):
             self.points_chk.setChecked(False)
             self.viewer.set_show_mesh(True)
             self.viewer.set_show_points(False)
+            # 尽量在当前上下文立刻上传，并把失败原因写到状态栏
+            try:
+                self.viewer.makeCurrent()
+                try:
+                    self.viewer.ensure_texture_uploaded()
+                finally:
+                    self.viewer.doneCurrent()
+            except Exception:
+                pass
+            self.viewer.update()
         else:
-            self.mesh_vis_chk.setChecked(False)
-            self.points_chk.setChecked(True)
-            self.viewer.set_show_mesh(False)
-            self.viewer.set_show_points(True)
+            # 无照片图集时（含 LOD2 标准色）仍显示网格顶点色，而不是只看点云
+            if has_mesh:
+                self.mesh_vis_chk.setChecked(True)
+                self.points_chk.setChecked(False)
+                self.viewer.set_show_mesh(True)
+                self.viewer.set_show_points(False)
+            else:
+                self.mesh_vis_chk.setChecked(False)
+                self.points_chk.setChecked(True)
+                self.viewer.set_show_mesh(False)
+                self.viewer.set_show_points(True)
         self.viewer.set_show_trajectory(False)
         self.viewer.set_color_mode(self.color_combo.currentIndex())
         self.viewer.set_view("iso")
@@ -1917,15 +2074,40 @@ class MainWindow(QMainWindow):
         self.stat_labels["faces"].setText(
             f"网格 {faces:,} 面" if faces else "网格 未生成")
         if has_tex:
+            gpu_ok = False
             try:
-                from PIL import Image as _Image
-                with _Image.open(texture) as _im:
-                    tw, th = _im.size
-                self.stat_labels["texture"].setText(f"纹理 {max(tw, th)}")
+                gpu_ok = bool(self.viewer.has_texture())
             except Exception:
-                self.stat_labels["texture"].setText("纹理 已生成")
+                gpu_ok = False
+            tex_err = ""
+            try:
+                tex_err = self.viewer.texture_error() if hasattr(self.viewer, "texture_error") else ""
+            except Exception:
+                tex_err = ""
+            if gpu_ok:
+                try:
+                    from PIL import Image as _Image
+                    with _Image.open(texture) as _im:
+                        tw, th = _im.size
+                    self.stat_labels["texture"].setText(f"纹理 {max(tw, th)}")
+                except Exception:
+                    self.stat_labels["texture"].setText("纹理 已生成")
+            else:
+                reason = (tex_err or "GPU 上传失败").strip()
+                # 截断过长路径/堆栈，状态栏只保留可读短句
+                if len(reason) > 80:
+                    reason = reason[:77] + "..."
+                msg = f"纹理未加载：{reason}"
+                self.stat_labels["texture"].setText(msg)
+                try:
+                    self.status_msg.setText(msg)
+                except Exception:
+                    pass
+                self._append_log(msg)
+                # 延迟再查一次（paintGL 可能稍后才上传）
+                QTimer.singleShot(250, self._refresh_texture_status_label)
         else:
-            self.stat_labels["texture"].setText("纹理 顶点色")
+            self.stat_labels["texture"].setText("标准色（无照片图集）")
         ortho = report.get("orthophoto", {}) or {}
         dsm = report.get("dsm", {}) or {}
         if ortho.get("width"):

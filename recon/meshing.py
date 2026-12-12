@@ -11,6 +11,56 @@ import numpy as np
 from .config import DenseResult, MeshResult, Settings
 
 
+def compute_vertex_normals(vertices, faces) -> np.ndarray:
+    """Area-weighted per-vertex normals (pure numpy). Degenerate verts -> (0,1,0)."""
+    V = np.asarray(vertices, np.float64)
+    F = np.asarray(faces, np.int64).reshape(-1, 3) if faces is not None and len(faces) else         np.zeros((0, 3), np.int64)
+    if len(V) == 0:
+        return np.zeros((0, 3), np.float32)
+    N = np.zeros((len(V), 3), np.float64)
+    if len(F) == 0:
+        N[:, 1] = 1.0
+        return N.astype(np.float32)
+    # drop out-of-range faces
+    F = F[(F.min(axis=1) >= 0) & (F.max(axis=1) < len(V))]
+    if len(F) == 0:
+        N[:, 1] = 1.0
+        return N.astype(np.float32)
+    v0, v1, v2 = V[F[:, 0]], V[F[:, 1]], V[F[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    for i in range(3):
+        np.add.at(N, F[:, i], fn)
+    lens = np.linalg.norm(N, axis=1)
+    out = np.zeros_like(N)
+    good = lens > 1e-12
+    out[good] = N[good] / lens[good, None]
+    out[~good, 1] = 1.0
+    return out.astype(np.float32)
+
+
+def ensure_vertex_normals(vertices, faces, normals=None, eps: float = 1e-8) -> np.ndarray:
+    """Keep usable normals; recompute when missing, wrong length, or mostly degenerate."""
+    V = np.asarray(vertices, np.float32)
+    n = len(V)
+    if n == 0:
+        return np.zeros((0, 3), np.float32)
+    if normals is not None:
+        N = np.asarray(normals, np.float32)
+        if len(N) == n:
+            norms = np.linalg.norm(N.astype(np.float64), axis=1)
+            if float(np.mean(norms > eps)) >= 0.5:
+                out = np.zeros((n, 3), np.float32)
+                good = norms > eps
+                out[good] = (N[good].astype(np.float64) / norms[good, None]).astype(np.float32)
+                if np.any(~good):
+                    # fill sparse degenerates from geometry when possible
+                    recomputed = compute_vertex_normals(V, faces)
+                    out[~good] = recomputed[~good]
+                return out
+    return compute_vertex_normals(V, faces)
+
+
+
 def _nearest_colors(vertices: np.ndarray, points: np.ndarray, colors: np.ndarray) -> np.ndarray:
     try:
         from scipy.spatial import cKDTree

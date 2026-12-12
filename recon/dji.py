@@ -472,7 +472,9 @@ def local_enu(metadata: list[dict]) -> tuple[np.ndarray, dict]:
     return out, {"lat0": lat0, "lon0": lon0, "alt0": alt0}
 
 
-def align_reconstruction_to_gps(recon, metadata: list[dict], ransac_error: float = 1.0) -> dict:
+def align_reconstruction_to_gps(recon, metadata: list[dict],
+                                ransac_error: float = 1.0, *,
+                                apply_transform: bool = True) -> dict:
     """把 SfM 重建对齐到 RTK ENU，并返回精度统计。
 
     SfM（即使使用 COLMAP pose prior）常常仍有一个整体 Sim3 偏移；
@@ -523,9 +525,9 @@ def align_reconstruction_to_gps(recon, metadata: list[dict], ransac_error: float
         t = mu_g - scale * (R @ mu_c)
         sim = pycolmap.Sim3d(float(scale), pycolmap.Rotation3d(R), t)
         inliers = len(C)
-    recon.transform(sim)
-    by_id = {im.name: im.image_id for im in recon.images.values()}
-    Cs = np.array([recon.images[by_id[n]].projection_center() for n in names])
+    Cs = sim * C
+    if apply_transform:
+        recon.transform(sim)
     err = np.linalg.norm(Cs - Gm, axis=1)
     return {
         "georeferenced": True,

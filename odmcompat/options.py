@@ -116,6 +116,28 @@ def settings_to_options(settings: Settings) -> dict:
             "ortho_true_prefer_nadir": bool(settings.ortho_true_prefer_nadir),
             "ortho_true_roof_tilt_deg": float(settings.ortho_true_roof_tilt_deg),
             "colmap_exe": settings.colmap_exe,
+            "mesh_style": str(getattr(settings, "mesh_style", "lod2") or "lod2"),
+            "lod_min_building_area_m2": float(getattr(
+                settings, "lod_min_building_area_m2", 15.0) or 15.0),
+            "lod_ground_offset_m": float(getattr(
+                settings, "lod_ground_offset_m", 0.05) or 0.0),
+            "lod_min_height_m": float(getattr(
+                settings, "lod_min_height_m", 1.5) or 1.5),
+            "lod_simplify_tol_m": float(getattr(
+                settings, "lod_simplify_tol_m", 0.4) or 0.4),
+            "lod_color_mode": str(getattr(
+                settings, "lod_color_mode", "standard") or "standard"),
+            "lod_detail": bool(getattr(settings, "lod_detail", True)),
+            "lod_window_source": str(getattr(
+                settings, "lod_window_source", "demo") or "demo"),
+            "lod_eaves_overhang_m": float(getattr(
+                settings, "lod_eaves_overhang_m", 0.28) or 0.28),
+            "lod_parapet_thickness_m": float(getattr(
+                settings, "lod_parapet_thickness_m", 0.25) or 0.25),
+            "lod_parapet_height_m": float(getattr(
+                settings, "lod_parapet_height_m", 0.65) or 0.65),
+            "lod_roof_hole_min_ground_density": float(getattr(
+                settings, "lod_roof_hole_min_ground_density", 150.0) or 150.0),
         },
     }
 
@@ -232,6 +254,42 @@ def apply_options(settings: Settings, options: dict) -> Settings:
         settings.ortho_true_roof_tilt_deg = float(ext.get(
             "ortho_true_roof_tilt_deg", settings.ortho_true_roof_tilt_deg))
         settings.colmap_exe = str(ext.get("colmap_exe", settings.colmap_exe))
+        settings.mesh_style = str(ext.get(
+            "mesh_style", getattr(settings, "mesh_style", "lod2")) or "lod2")
+        if settings.mesh_style not in ("organic", "lod2"):
+            settings.mesh_style = "lod2"
+        settings.lod_min_building_area_m2 = float(ext.get(
+            "lod_min_building_area_m2",
+            getattr(settings, "lod_min_building_area_m2", 15.0)))
+        settings.lod_ground_offset_m = float(ext.get(
+            "lod_ground_offset_m",
+            getattr(settings, "lod_ground_offset_m", 0.05)))
+        settings.lod_min_height_m = float(ext.get(
+            "lod_min_height_m", getattr(settings, "lod_min_height_m", 1.5)))
+        settings.lod_simplify_tol_m = float(ext.get(
+            "lod_simplify_tol_m", getattr(settings, "lod_simplify_tol_m", 0.4)))
+        settings.lod_color_mode = str(ext.get(
+            "lod_color_mode", getattr(settings, "lod_color_mode", "standard"))
+            or "standard")
+        if settings.lod_color_mode not in ("standard", "photo", "ortho", "texture"):
+            settings.lod_color_mode = "standard"
+        settings.lod_detail = bool(ext.get(
+            "lod_detail", getattr(settings, "lod_detail", True)))
+        _wsrc = str(ext.get("lod_window_source",
+                            getattr(settings, "lod_window_source", "demo")) or "demo")
+        settings.lod_window_source = _wsrc if _wsrc in ("demo", "photo") else "demo"
+        settings.lod_eaves_overhang_m = float(ext.get(
+            "lod_eaves_overhang_m",
+            getattr(settings, "lod_eaves_overhang_m", 0.28)))
+        settings.lod_parapet_thickness_m = float(ext.get(
+            "lod_parapet_thickness_m",
+            getattr(settings, "lod_parapet_thickness_m", 0.25)))
+        settings.lod_parapet_height_m = float(ext.get(
+            "lod_parapet_height_m",
+            getattr(settings, "lod_parapet_height_m", 0.65)))
+        settings.lod_roof_hole_min_ground_density = float(ext.get(
+            "lod_roof_hole_min_ground_density",
+            getattr(settings, "lod_roof_hole_min_ground_density", 150.0)))
     return settings
 
 

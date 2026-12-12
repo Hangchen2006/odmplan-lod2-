@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 *.egg-info/
 .venv/
+.venv-*/
 venv/
 .env
 .env.*
@@ -15,6 +16,12 @@ output/
 cuda_work/
 screenshots/
 三维建模/
+/.workbuddy/
+
+# Local model weights
+/weights/
+/third_party/*/weights/*.pt
+/third_party/*/weights/*.tar
 
 # Bundled third-party binaries (download separately; see tools/README.md)
 tools/colmap-*/
@@ -23,5 +30,9 @@ tools/openmvs-*/
 # Logs / temp
 *.log
 *.tmp
+*.bak*
+/_bak_*/
+/_tmp_*.py
+/pip-uninstall-*/
 .DS_Store
 Thumbs.db

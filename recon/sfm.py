@@ -475,7 +475,9 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         ext.sift.max_num_features = int(settings.sfm_max_features)
         ext.sift.peak_threshold = float(getattr(settings, "sift_peak_threshold", 0.0045))
         ext.sift.estimate_affine_shape = False
-        reader_kwargs = {"camera_model": "SIMPLE_RADIAL"}
+        # 相机模型可由 settings 指定；默认保持 SIMPLE_RADIAL 兼容旧结果
+        _cam = str(getattr(settings, "camera_model", "") or "").strip() or "SIMPLE_RADIAL"
+        reader_kwargs = {"camera_model": _cam}
         mask_dir = str(getattr(settings, "mask_dir", "") or "")
         if mask_dir and Path(mask_dir).is_dir() and any(Path(mask_dir).glob("*.png")):
             reader_kwargs["mask_path"] = mask_dir
@@ -625,6 +627,8 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     # refine focal，120 张等大子集可能把焦距拉塌（实测 2795px -> 284px），
     # 导致只注册一个局部小模型。优先固定焦距；失败再放开重试。
     fix_focal = bool(image_mode and has_focal_prior)
+    if bool(getattr(settings, "sfm_start_refine_focal", False)):
+        fix_focal = False
     if log and fix_focal:
         log("影像 EXIF 有焦距先验：建图阶段固定焦距（避免焦距漂移）")
 
@@ -733,6 +737,49 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if image_mode and capture_metadata:
         if progress:
             progress(0.86, "RTK 地理配准")
+        fixed_rtk = [m for m in capture_metadata if str(m.get("rtk_flag")) == "50"]
+        if len(fixed_rtk) >= max(10, 0.8 * len(images)):
+            def check_rtk(model):
+                try:
+                    fit = dji.align_reconstruction_to_gps(model, fixed_rtk,
+                                                           apply_transform=False)
+                except Exception as exc:
+                    if log:
+                        log(f"空三 RTK 复核无法计算：{exc}")
+                    return None
+                n = fit.get("registered", 0)
+                if n < max(10, 0.8 * model.num_reg_images()):
+                    return None
+                return fit
+
+            def poor_rtk(fit):
+                return (fit is not None and fit["camera_rmse"] > 2.0
+                        and fit["inliers"] < 0.90 * fit["registered"])
+
+            fit = check_rtk(recon)
+            if poor_rtk(fit):
+                if log:
+                    log(f"空三 RTK 复核：RMSE={fit['camera_rmse']:.2f}m，"
+                        f"内点 {fit['inliers']}/{fit['registered']}，自动重试建图")
+                min_retry_reg = max(min_reg, 0.90 * registered)
+                retries = ([("rtk_retry_pair", True)] if use_forced else [])
+                retries.append(("rtk_retry_auto", False))
+                for tag, forced in retries:
+                    if cancel is not None and cancel.is_set():
+                        raise RuntimeError("用户取消")
+                    alternative = attempt(tag, refine_focal=not fix_focal, force_pair=forced)
+                    if alternative is None or alternative.num_reg_images() < min_retry_reg:
+                        continue
+                    candidate = check_rtk(alternative)
+                    if log and candidate is not None:
+                        log(f"空三 RTK 复核 {tag}：RMSE={candidate['camera_rmse']:.2f}m，"
+                            f"内点 {candidate['inliers']}/{candidate['registered']}")
+                    if candidate is not None and not poor_rtk(candidate):
+                        recon = alternative
+                        registered = int(recon.num_reg_images())
+                        break
+                else:
+                    raise RuntimeError("空三 RTK 复核未通过：重试后仍无法确认相机位置，已在稠密重建前停止。")
         try:
             geo = dji.align_reconstruction_to_gps(recon, capture_metadata)
             if log and geo.get("georeferenced"):
@@ -765,6 +812,9 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         finally:
             cuda_colmap.cleanup(cuda_meta)
             cuda_meta = None
+            # 临时 job（含临时影像副本）已经删了：把 image_dir 指回原始影像目录，
+            # 否则后面检门/检窗/贴图拿着一个不存在的路径整段跳过
+            frame_dir = orig_frame_dir
         if log:
             log("CUDA 前端完成；稀疏建图/BA 使用 PyCOLMAP CPU")
 

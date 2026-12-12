@@ -254,8 +254,19 @@ def _texture_colmap(settings: Settings, mvs_workspace: Path, mesh_ply: Path,
     N = data.get("normals")
     N = np.asarray(N, np.float64) if N is not None and len(N) == len(V) \
         else np.zeros((len(V), 3), np.float64)
+    if not np.any(np.abs(N) > 1e-8):
+        try:
+            from .meshing import compute_vertex_normals
+            N = compute_vertex_normals(V, F).astype(np.float64)
+        except Exception:
+            N = np.zeros((len(V), 3), np.float64)
+            N[:, 2] = 1.0
+    from .colmap_mvs import choose_uv_flip
+    uv_flip = bool(choose_uv_flip(UV, src_tex, faces=F))
+    if log:
+        log(f"纹理 UV flip={int(uv_flip)}（PLY 左上原点，按图集采样选定）")
     return {"vertices": V, "faces": F, "uvs": UV, "normals": N,
-            "texture": src_tex, "materials": 1, "uv_flip": True,
+            "texture": src_tex, "materials": 1, "uv_flip": uv_flip,
             "backend": "COLMAP mesh_texturer"}
 
 
@@ -348,7 +359,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
     UV = np.asarray(tex_data["uvs"], np.float64)
     N = np.asarray(tex_data["normals"], np.float64)
     src_tex = Path(tex_data["texture"])
-    uv_flip = bool(tex_data.get("uv_flip", True))
+    uv_flip = bool(tex_data.get("uv_flip", False))
     if len(V) < 100 or len(F) < 100:
         raise RuntimeError("OpenMVS 网格为空")
     if not np.any(N):
