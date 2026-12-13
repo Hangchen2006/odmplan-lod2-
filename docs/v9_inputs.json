@@ -1,0 +1,17 @@
+{
+  "factory_v8.zip": "8d9c0f458610f2607a377970945dee6e544fa3a5e07b815722cec70538d91701",
+  "datasets": {
+    "工厂图": {
+      "images": 228,
+      "sha256": "0884570d4390b2fa593871b916381770c4a330769a332b795ad8902c3540ca98"
+    },
+    "校医院": {
+      "images": 70,
+      "sha256": "2144796e9f432fbdf7c280797f084d5a4a6ae91375643f1bb2cdfadf40908bad"
+    },
+    "夜景图": {
+      "images": 23,
+      "sha256": "abd2341788834ee34fdc407159d7339bebe07a38de1cf987b8c9bfe82d2b4675"
+    }
+  }
+}

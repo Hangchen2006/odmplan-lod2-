@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V9 · 立面复核</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f2f5f6;color:#142f37;font:15px/1.55 "Microsoft YaHei",sans-serif}
+header,.bar{display:flex;flex-wrap:wrap;align-items:center;gap:12px}header{background:#163842;color:white;padding:16px 3%}
+strong{font-size:20px}button,select,input,textarea,.upload{font:inherit;border:1px solid #c1ced0;border-radius:6px;padding:7px 10px;background:white;color:#163842;min-width:0}
+button,.upload{cursor:pointer}button:hover,.upload:hover{background:#e4f5f4}.primary{background:#067664;color:white;border-color:#067664}.primary:hover{background:#026252}
+main{width:94%;max-width:1600px;margin:20px auto}.layout{display:grid;grid-template-columns:228px 1fr;gap:18px;margin-top:14px}
+aside,article{background:white;padding:16px;border-radius:10px;min-width:0}aside select{width:100%;margin-bottom:10px}
+#list{max-height:68vh;overflow:auto}#list button{display:block;width:100%;text-align:left;border:0;font-size:13px;padding:9px}
+#list button.on{background:#d3efe9;color:#02564c;font-weight:bold}
+h2{font-size:19px;margin:4px 0}small,.note{color:#526b73}#views{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:12px;margin:16px 0}
+figure{margin:0;min-width:0}canvas{width:100%;background:#152c34;display:block;border-radius:6px}figcaption{font-size:13px;overflow-wrap:anywhere}
+a{color:#006c68}label{display:inline-grid;gap:4px}textarea{width:100%;margin:12px 0}.push{margin-left:auto}
+details{padding:10px 0}summary{cursor:pointer;color:#15635e}#evidence{max-width:100%}#notice{color:#8d4800}
+@media(max-width:800px){.layout{display:block}#list{max-height:150px}article{margin-top:12px}}
+</style>
+<header><strong id="title"></strong><span id="progress"></span><span class="push" id="storage"></span>
+<label class="upload">导入进度<input id="load" type="file" accept=".json" hidden></label><button id="export">导出复核记录</button></header>
+<main>
+<div class="bar"><label>复核人<input id="reviewer" placeholder="署名"></label>
+<p class="note">先查原图，再判断构件是否可见。投影框可能偏移，雨棚不能单独证明门洞存在。关闭前请导出。</p>
+<button class="push" id="add">＋ 补录漏项</button></div>
+<div class="layout"><aside><select id="filter"><option value="">全部状态</option><option value="unsigned">未署名</option><option value="missing">无候选视图</option></select><select id="wall"><option value="">全部墙面</option></select><div id="list"></div></aside>
+<article><div class="bar"><h2 id="name"></h2><span id="method" class="note"></span><button class="push" id="prev">上一项</button><button id="next">下一项</button></div>
+<div id="views"></div><div id="notice"></div>
+<label>核实原图（点照片下方按钮或从全量清单选择）<select id="evidence"></select></label> <a id="photo" target="_blank" rel="noopener">打开原图</a>
+<details><summary>墙面坐标与补录信息 · 米</summary>
+<p class="note">原点为查看器 X,Y,Z，横轴为沿墙单位向量 X,Z。框为左、底、右、顶。补录沿用当前墙面，坐标以实际测量为准。修改后上方仍显示原候选证据。</p>
+<div class="bar"><label>楼栋与墙面<input id="plane"></label><label>原点<input id="origin" size="29"></label><label>横轴<input id="axis" size="22"></label><label>局部框<input id="bounds" size="32"></label></div></details>
+<div class="bar"><label>类别<select id="kind"><option value="window">窗</option><option value="door">门</option></select></label>
+<label>判定<select id="status"></select></label><label>关联雨棚编号<input id="canopy" placeholder="如有则填写"></label><span id="signed"></span></div>
+<textarea rows="2" id="notes" placeholder="请写明门洞可见依据、遮挡或排除原因、位置修订和补录依据"></textarea>
+<div class="bar"><button class="primary" id="save">记录并继续</button><span id="feedback"></span></div>
+<hr style="border:0;border-top:1px solid #dce4e5;margin:20px 0">
+<label style="display:block"><input type="checkbox" id="complete"> 我已逐面检查原图，补录遗漏并复核所有候选</label>
+<small>复核后导出 JSON。完成勾选不代表通过验收，仍需冻结清单并独立评分。</small>
+</article></div></main>
+<script>
+"use strict";
+const seed=__DATA__;
+const $=id=>document.getElementById(id), statuses={pending:"待核",confirmed:"确认可见",occluded:"遮挡",inferred:"推定",rejected:"排除"};
+let data=structuredClone(seed),current=0,dirty=false;
+const key="v9-"+seed.seed;
+function store(){
+ try{localStorage.setItem(key,JSON.stringify(data));$("storage").textContent="本机已暂存"}
+ catch{$("storage").textContent="请导出保存"}
+}
+try{const raw=localStorage.getItem(key);if(raw)data=JSON.parse(raw)}catch{}
+$("title").textContent="V9  /  "+data.dataset+" · 立面复核";
+for(const [value,text] of Object.entries(statuses)){
+ for(const id of ["filter","status"])$(id).add(new Option(text,value));
+}
+$("evidence").add(new Option("请选择",""));
+for(const name of Object.keys(seed.photos))$("evidence").add(new Option(name,name));
+function visible(){
+ const filter=$("filter").value,wall=$("wall").value;
+ return data.rows.map((r,i)=>i).filter(i=>{
+  const r=data.rows[i];
+  return (!wall||r.wall===wall)&&(!filter||r.status===filter||
+    (filter==="unsigned"&&!r.reviewer)||(filter==="missing"&&!r.views.length))
+ })
+}
+function menu(){
+ const wall=$("wall").value;
+ $("wall").length=1;
+ for(const w of new Set(data.rows.map(r=>r.wall)))$("wall").add(new Option(w,w));
+ $("wall").value=wall;
+ $("progress").textContent="已复核 "+data.rows.filter(r=>r.reviewer&&r.status!=="pending").length+" / "+data.rows.length+"　确认可见 "+data.rows.filter(r=>r.status==="confirmed").length;
+ $("list").replaceChildren();
+ for(const i of visible()){
+  const r=data.rows[i],b=document.createElement("button");
+  b.textContent=r.id+" · "+statuses[r.status];
+  if(i===current)b.className="on";
+  b.onclick=()=>go(i);$("list").append(b);
+ }
+ const active=$("list").querySelector(".on");
+ if(active)$("list").scrollTop+=active.getBoundingClientRect().top-$("list").getBoundingClientRect().top-90;
+}
+function photo(){const file=$("evidence").value;$("photo").hidden=!file;if(file)$("photo").href=seed.photos[file]}
+function view(v){
+ const fig=document.createElement("figure"),c=document.createElement("canvas"),caption=document.createElement("figcaption");
+ c.width=540;c.height=350;const ctx=c.getContext("2d"),im=new Image();
+ im.onload=()=>{
+  const [w,h]=v.size||[im.width,im.height];
+  const [x,y,r,b]=v.box.map((n,i)=>n*(i%2?im.height/h:im.width/w));
+  const scale=Math.min(240/(r-x),195/(b-y));
+  const dx=270-(x+r)/2*scale,dy=175-(y+b)/2*scale;
+  ctx.drawImage(im,dx,dy,im.width*scale,im.height*scale);
+  ctx.strokeStyle="#ffcd43";ctx.lineWidth=3;ctx.strokeRect(dx+x*scale,dy+y*scale,(r-x)*scale,(b-y)*scale);
+ };
+ im.onerror=()=>{ctx.fillStyle="white";ctx.font="22px sans-serif";ctx.fillText("无法读取本地照片",60,120)};
+ im.src=v.url||seed.photos[v.photo];
+ const a=document.createElement("a");a.href=seed.photos[v.photo];a.target="_blank";a.rel="noopener";a.textContent=v.photo;
+ const pick=document.createElement("button");pick.textContent="用此原图";pick.onclick=()=>{$("evidence").value=v.photo;photo();dirty=true};
+ caption.append(a,document.createElement("br"),pick);fig.append(c,caption);$("views").append(fig);
+}
+function go(i,force=false){
+ if(dirty&&!force&&!confirm("当前修改尚未记录，放弃修改？"))return;
+ dirty=false;current=i;const r=data.rows[i];menu();
+ $("name").textContent=r.id+"  /  "+r.wall;
+ $("method").textContent=({reviewed_canopy_axis:"按雨棚推定",row_peaks:"行峰值",reviewed_jambs:"窗框候选",previous_model:"沿用旧模型",model_projection:"历史面板投影，未判断遮挡",manual:"人工补录"})[r.method];
+ $("views").replaceChildren();for(const v of r.views)view(v);
+ $("notice").textContent=r.views.length?"":"无可用投影，请在原图中核实。";
+ $("signed").textContent=r.reviewer?"上次复核人 "+r.reviewer:"未签名";
+ $("feedback").textContent="";$("plane").value=r.wall;
+ for(const id of ["origin","axis","bounds","kind","status","canopy","notes","evidence"])$(id).value=r[id]||"";
+ $("complete").checked=data.complete;photo()
+}
+function step(j){const list=visible(),k=list.indexOf(current);if(list.length)go(list[(k+j+list.length)%list.length])}
+$("prev").onclick=()=>step(-1);$("next").onclick=()=>step(1);
+for(const id of ["filter","wall"])$(id).onchange=()=>{menu();if(visible().length)go(visible()[0])};
+$("evidence").onchange=photo;
+document.querySelector("article").oninput=e=>{if(e.target.id!=="complete")dirty=true};
+$("save").onclick=()=>{
+ const reviewer=$("reviewer").value.trim(),r={...data.rows[current],reviewer};
+ if(!reviewer)return alert("请填写复核人");
+ r.wall=$("plane").value.trim();
+ for(const id of ["kind","status","canopy","notes","evidence"])r[id]=$(id).value.trim();
+ for(const [id,length] of [["origin",3],["axis",2],["bounds",4]]){
+  r[id]=$(id).value.trim().split(/[,， ]+/).map(Number);
+  if(r[id].length!==length||!r[id].every(Number.isFinite))return alert("坐标格式不正确");
+ }
+ const [l,b,x,y]=r.bounds;
+ if(!r.wall||l>=x||b>=y||Math.abs(Math.hypot(...r.axis)-1)>1e-5)return alert("请检查墙面、单位轴和局部框");
+ if(r.status==="confirmed"&&!r.evidence)return alert("请指定核实原图");
+ const old=seed.rows[current];
+ if((r.kind==="door"||r.status!=="confirmed"||!old||["wall","kind","origin","axis","bounds"].some(k=>JSON.stringify(old[k])!==JSON.stringify(r[k])))&&!r.notes)return alert("请填写复核依据");
+ data.rows[current]=r;data.reviewer=reviewer;data.complete=false;dirty=false;store();
+ const ids=visible(),next=ids.find(i=>i>current)??ids.find(i=>i!==current)??current;
+ go(next);$("feedback").textContent="已记录 "+r.id;
+};
+$("complete").onchange=()=>{
+ if($("complete").checked&&(dirty||!$("reviewer").value.trim()||data.rows.some(r=>r.status==="pending"||!r.reviewer))){
+  $("complete").checked=false;return alert("请先完成每项复核并署名");
+ }
+ data.complete=$("complete").checked;data.reviewer=$("reviewer").value.trim();store()
+};
+$("add").onclick=()=>{
+ if(dirty)return alert("请先记录当前修改");
+ const r=structuredClone(data.rows[current]);
+ Object.assign(r,{id:"manual_"+(data.rows.length+1),method:"manual",views:[],bounds:[],reviewer:"",status:"pending",evidence:"",notes:"",canopy:""});
+ data.rows.push(r);data.complete=false;$("filter").value="";$("wall").value="";go(data.rows.length-1);document.querySelector("details").open=true;
+};
+$("export").onclick=()=>{
+ if(dirty)return alert("请先记录当前修改");
+ const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:"application/json"}));
+ a.download=data.tag+"_review.json";a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000)
+};
+$("load").onchange=async e=>{
+ try{const d=JSON.parse(await e.target.files[0].text());if(d.seed!==seed.seed||!Array.isArray(d.rows)||!d.rows.length)throw Error();
+ if(!confirm("用导入记录替换当前进度？"))return;
+ data=d;$("reviewer").value=d.reviewer;$("filter").value="";$("wall").value="";go(0,true);store()}catch{alert("请导入同一清单的 JSON 文件")}
+};
+function jump(){const i=data.rows.findIndex(r=>r.id===location.hash.slice(1));$("wall").value="";$("filter").value="";go(Math.max(0,i))}
+$("reviewer").value=data.reviewer;jump();window.onhashchange=jump;
+</script></html>
