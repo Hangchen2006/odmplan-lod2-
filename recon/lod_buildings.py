@@ -62,6 +62,9 @@ class Building:
     entrance_edge_index: int | None = None
     open_edge_indices: list[int] = field(default_factory=list)
     skip_wall_edges: list[int] = field(default_factory=list)
+    span_roof: object | None = None
+    span_index: int = -1
+    measured_steps: bool = False
 
 
 def _log(log, msg: str) -> None:
@@ -7429,14 +7432,28 @@ def _supported_level_roof(planes, roof: np.ndarray, poly: np.ndarray):
                 & (counts >= 12))
     if np.count_nonzero(interior) < max(12, 0.35 * _poly_area(poly)):
         return None
-    y_groups = np.split(roof[np.argsort(inverse), 1], np.cumsum(counts)[:-1])
+    order = np.argsort(inverse)
+    y_groups = np.split(roof[order, 1], np.cumsum(counts)[:-1])
     heights = np.array([np.median(y_groups[i]) for i in np.flatnonzero(interior)])
     level = float(np.median(heights))
     support = np.abs(heights - level) <= 0.12
     xy = centers[interior][support]
-    if float(support.mean()) < 0.80 or np.any(
-            np.ptp(xy, axis=0) < 0.60 * np.ptp(poly, axis=0)):
+    if float(support.mean()) < 0.80:
         return None
+    required = .60 * np.ptp(poly, axis=0)
+    if np.any(np.ptp(xy, axis=0) < required):
+        # Cell centres discard up to one metre of measured span. Only count
+        # the portion actually occupied by level observations in each cell.
+        ids = np.flatnonzero(interior)[support]
+        starts = np.r_[0, np.cumsum(counts)]
+        extent = []
+        for idx in ids:
+            group = roof[order[starts[idx]:starts[idx+1]]]
+            on_deck = group[np.abs(group[:,1]-level) <= .12]
+            if len(on_deck) >= 12:
+                extent.extend(np.percentile(on_deck[:,[0,2]], [10,90], axis=0))
+        if not extent or np.any(np.ptp(extent, axis=0) < required):
+            return None
     slope, *_ = np.linalg.lstsq(xy - xy.mean(axis=0),
                                heights[support] - heights[support].mean(),
                                rcond=None)
@@ -9449,6 +9466,46 @@ def _is_true_masonry_annex(b, pts: np.ndarray, pitched: bool) -> bool:
     return True
 
 
+def _join_supported_shed(annex, host, pts, log=None):
+    """仅在窄缝上方实测到连续低屋面时，将矩形棚边延伸到主墙。"""
+    ring = _loop_ring(np.asarray(annex.footprint_xz, np.float64))
+    if not _HAS_SHAPELY or len(ring) != 4 or not _is_ortho_polygon(ring) or annex.holes_xz:
+        return
+    main = _shapely_poly(host)
+    if not (.1 < main.distance(_shapely_poly(annex)) <= 1.05):
+        return
+    walls = _loop_ring(np.asarray(host.footprint_xz, np.float64))
+    for i, a in enumerate(ring):
+        edge = ring[(i + 1) % 4] - a
+        length = np.linalg.norm(edge)
+        if length < 2.5:
+            continue
+        along = edge / length
+        outward = a - ring[i - 1]
+        outward /= np.linalg.norm(outward)
+        for b, c in zip(walls, np.roll(walls, -1, axis=0)):
+            gap = (b - a) @ outward
+            if not (.1 < gap <= 1.05) or abs((c - b) @ outward) > 1e-5:
+                continue
+            lo, hi = sorted(((b - a) @ along, (c - a) @ along))
+            if min(length, hi) - max(0, lo) < .65 * length:
+                continue
+            q = ring.copy()
+            q[[i, (i + 1) % 4]] += gap * outward
+            shape = _ShapelyPolygon(q)
+            if not shape.is_valid or shape.intersection(main).area > 1e-5:
+                continue
+            # 避开墙面和原棚边，分条验证整段缝隙，避免跨过露天通道。
+            roof = pts[abs(pts[:, 1] - annex.eaves_y) < .7][:, [0, 2]] - a
+            counts, _, _ = np.histogram2d(
+                roof @ outward, roof @ along, bins=(3, int(np.ceil(length / .5))),
+                range=((gap * .15, gap * .85), (0, length)))
+            if np.all(np.mean(counts >= 3, axis=1) >= .8):
+                if _apply_polygon_to_building(annex, shape, pts):
+                    _log(log, f"LOD2：连续棚顶接至主墙，延伸 {gap:.2f}m")
+                return
+
+
 def _classify_and_clip_sheds(buildings: list, pts: np.ndarray, log=None) -> list:
     """贴墙且明显更低的体量：坡屋面/无压顶/敞口/可透地 → kind=shed；真砖混一层保留 building。"""
     if not buildings:
@@ -9525,6 +9582,8 @@ def _classify_and_clip_sheds(buildings: list, pts: np.ndarray, log=None) -> list
         if pitched or open_end or (not masonry and not has_coping):
             annex.kind = "shed"
             _clip_annex_to_host(annex, host, pts, log=log)
+            if pitched:
+                _join_supported_shed(annex, host, pts, log=log)
             _prepare_shed(annex, pts, host=host, log=log)
     return buildings
 
@@ -9964,12 +10023,117 @@ def _prune_holes_outside_footprint(buildings: list, log=None) -> None:
         b.holes_xz = kept
 
 
+def _restore_recessed_end_wall(poly, points, ground_y, eaves_y, log=None):
+    """窄檐残留在楼端时，用上层竖墙和两条檐线验证缺失的角。"""
+    ring = np.asarray(poly, dtype=np.float64)
+    height = eaves_y - ground_y
+    if len(ring) < 6 or height <= 4.5 or not _is_ortho_polygon(ring):
+        return ring
+
+    def covered(coords, length):
+        counts, _ = np.histogram(coords, bins=max(4, int(np.ceil(length / .5))),
+                                 range=(0, length))
+        return np.mean(counts >= 3)
+
+    # 两个遍历方向均检查。A-B-C 为窄凸出，D-E 为疑似误退的墙。
+    for order in (ring, ring[::-1]):
+        for i in range(len(order)):
+            a, b, c, d, e, f = np.roll(order, -i, axis=0)[:6]
+            depth = np.linalg.norm(c - d)
+            length = np.linalg.norm(e - d)
+            lip = np.linalg.norm(c - b)
+            if not (1.5 <= depth <= 5 and 3 <= length <= 18 and 0 < lip <= 1):
+                continue
+            u, v = (c - d) / depth, (e - d) / length
+            if (abs(u @ v) > 1e-6 or (c - b) @ v < lip - 1e-6
+                    or (b - a) @ u < depth - .1 or (f - e) @ u >= 0):
+                continue
+            # 局部坐标原点为 D，沿 u 向楼外搜索，v 沿墙。
+            x = points[:, 0] - d[0]
+            z = points[:, 2] - d[1]
+            s = x * u[0] + z * u[1]
+            t = x * v[0] + z * v[1]
+            local = (s > -.25) & (s < depth + .8) & (t >= 0) & (t < length + .8)
+            s, t, y = s[local], t[local], points[local, 1]
+            # 低棚遮挡下层时，要求上层两个高度段都存在连续竖墙。
+            h = (y - ground_y) / height
+            upper = (h > .55) & (h < .90) & (t < length)
+            if covered(t[upper & (abs(s) < .22)], length) > .2:
+                continue
+            hits = s[upper & (s > depth - 1) & (s <= depth + .1)]
+            if len(hits) < 60:
+                continue
+            offset = float(np.median(hits))
+            wall = upper & (abs(s - offset) < .18)
+            if any(covered(t[wall & tier], length) < .7
+                   for tier in (h < .73, h >= .73)):
+                continue
+            interior = (s > .25) & (s < offset - .25) & (t < length - .25)
+            if np.count_nonzero(interior & (h < .15)) > 10 * length * offset:
+                continue
+            roof = abs(y - eaves_y) < .65
+            if (covered(t[roof & (abs(s - offset) < .75)], length) < .7
+                    or covered(s[roof & (abs(t - length) < .8)], offset) < .7):
+                continue
+            # 保持原顶点顺序，避免影响按边编号的立面数据。
+            idx = np.arange(len(ring))
+            if order is not ring:
+                idx = idx[::-1]
+            ib, ic, id_, ie = np.roll(idx, -i)[1:5]
+            candidate = ring.copy()
+            candidate[ib] = b + (offset - depth) * u
+            candidate[ie] = e + offset * u
+            candidate = np.delete(candidate, [ic, id_], axis=0)
+            gain = _poly_area(candidate) - _poly_area(ring)
+            if (0 < gain <= .2 * _poly_area(ring)
+                    and not _poly_self_intersects(candidate)
+                    and _is_ortho_polygon(candidate)):
+                _log(log, f"LOD2：按上层外墙和檐线恢复楼角，外移 {offset:.2f}m，补回 {gain:.1f}m²")
+                return candidate
+    return ring
+
+
+def _resolve_crossed_outline(ring, min_area, log=None):
+    """Keep a sole dominant face only if the crossing produces subminimum scraps."""
+    if not _HAS_SHAPELY or len(ring) < 4:
+        return ring
+    from shapely.geometry import Polygon, LineString
+    from shapely.ops import polygonize, unary_union, orient
+
+    original = Polygon(ring)
+    if original.is_valid or not np.isfinite(ring).all():
+        return ring
+    noded = unary_union(LineString(original.exterior.coords))
+    faces = sorted(polygonize(noded), key=lambda p: p.area, reverse=True)
+    if len(faces) < 2 or faces[0].interiors or faces[0].area < min_area:
+        return ring
+    scraps = sum(p.area for p in faces[1:])
+    if scraps >= min_area or scraps > .05 * faces[0].area:
+        return ring
+    main = orient(faces[0], sign=1 if original.exterior.is_ccw else -1)
+    _log(log, f"LOD2：自交足迹保留主体 {main.area:.2f} m²，剔除小碎环 {scraps:.2f} m²")
+    return np.array(main.exterior.coords[:-1], dtype=float)
+
+
 def extract_buildings(points: np.ndarray, settings: Settings,
                       log=None) -> list[Building]:
     """从 view-space 点云提取并规则化建筑足迹 + 屋顶平面。"""
     pts = np.asarray(points, np.float64)
     if len(pts) < 500:
         return []
+    if (getattr(settings, "night_mode", False)
+            and not getattr(settings, "lod_manual_footprint", None)
+            and not getattr(settings, "lod_manual_cuts", None)
+            and not getattr(settings, "lod_split_inner_wall", False)):
+        from .night_blocks import separate
+        blocks = separate(pts, log, min_area=float(
+            getattr(settings, "lod_min_building_area_m2", 15) or 15),
+            min_height=float(getattr(settings, "lod_min_height_m", 1.5) or 1.5))
+        if blocks:
+            _apply_envelope_params(blocks, pts, settings)
+            return blocks
+        if log:
+            log("夜景分栋：地面通道或屋面证据不足，继续常规提取")
     cell = _cell_size_m(pts[:, [0, 2]])
     max_h, min_h, cnt, ox, oz = _raster_heights(pts, cell)
     ground = _estimate_ground(min_h, cnt, cell)
@@ -10052,6 +10216,18 @@ def extract_buildings(points: np.ndarray, settings: Settings,
             # 1–2 m² 的“孔”多为栅格毛刺/内部落地点，不足以构成院落/天井
             min_hole_area = max(2.0, 16.0 * cell * cell)
             holes = [h for h in holes if _poly_area(h) >= min_hole_area]
+            # Only replace a single merged component. Keep distinct neighbours,
+            # manual edits and closed courtyards on the normal path.
+            if (holes and _HAS_SHAPELY and len(parts) == 1 and not _cuts_active
+                    and not getattr(settings, "lod_manual_footprint", None)
+                    and not getattr(settings, "lod_split_inner_wall", False)
+                    and not getattr(settings, "night_mode", False)
+                    and np.count_nonzero(stats[1:, cv2.CC_STAT_AREA] * cell**2 >= min_area) == 1):
+                from .open_ground import split_open_component
+                blocks = split_open_component(pts, poly, holes, min_area, min_h_m, log)
+                if blocks:
+                    _apply_envelope_params(blocks, pts, settings)
+                    return blocks
             solid_area = _footprint_solid_area(poly, holes)
             if solid_area < min_area * 0.5:
                 continue
@@ -10118,6 +10294,27 @@ def extract_buildings(points: np.ndarray, settings: Settings,
                 footprint_xz=poly, ground_y=ground_y, eaves_y=eaves_y,
                 holes_xz=holes, roof_planes=planes, roof_y_max=roof_ymax,
                 point_idx=np.flatnonzero(inside))
+            if (not _cuts_active and not getattr(settings, "night_mode", False)
+                    and not getattr(settings, "lod_manual_footprint", None)
+                    and not getattr(settings, "lod_split_inner_wall", False)):
+                from .stepped_facade import fit_pair
+                pair = fit_pair(pts, poly, ground_y, eaves_y, min_area, log)
+                if pair is not None:
+                    outline, level, annex, slopes, low = pair
+                    # Do not fill supported courtyards or absorb a separate block.
+                    if all(not _point_in_poly(h, outline).any() for h in holes):
+                        b.footprint_xz = outline
+                        b.holes_xz = []
+                        b.eaves_y = float(level)
+                        b.roof_planes = [(np.array([0., 1., 0.]), -float(level))]
+                        b.point_idx = np.flatnonzero(_point_in_poly(pts[:, [0, 2]], outline))
+                        b.measured_steps = True
+                        shed = Building(annex, ground_y, float(low), kind="shed",
+                                        roof_planes=slopes, roof_style="gable",
+                                        point_idx=np.flatnonzero(_point_in_poly(pts[:, [0, 2]], annex)))
+                        _prepare_shed(shed, pts, host=b, log=log)
+                        buildings.extend([b, shed])
+                        continue
             for bb in _split_low_mass(b, pts, max_h, ground, ox, oz, cell,
                                       min_area, log):
                 buildings.append(bb)
@@ -10125,6 +10322,8 @@ def extract_buildings(points: np.ndarray, settings: Settings,
                 _log(log, f"LOD2：部件 area={solid_area:.1f}m²，内孔 {len(holes)} 个")
     # 低体量拆分后再按立面支撑收口：避免把贴墙棚屋并进主楼外接矩形
     for b in buildings:
+        if getattr(b, "measured_steps", False):
+            continue
         if str(getattr(b, "kind", "building")) in ("canopy", "shed"):
             continue
         # 已拆出的低附楼不要重拟合屋面，否则平顶附楼会被收成 shed
@@ -10163,8 +10362,15 @@ def extract_buildings(points: np.ndarray, settings: Settings,
                 b.footprint_xz, min_step=1.6, min_width=1.15,
                 wall_pts=wall, ground_y=b.ground_y, eaves_y=b.eaves_y, log=log,
                 near_pts=_near)
+            if not _cuts_active and not b.holes_xz:
+                b.footprint_xz = _restore_recessed_end_wall(
+                    b.footprint_xz, _near, b.ground_y, b.eaves_y, log)
             _log(log, "LOD2：" + _poly_trace_str("主楼按墙线收口后", b.footprint_xz))
         b.footprint_xz = _loop_ring(b.footprint_xz)
+        if (not b.holes_xz and not _cuts_active
+                and not getattr(settings, "lod_manual_footprint", None)
+                and not getattr(settings, "lod_split_inner_wall", False)):
+            b.footprint_xz = _resolve_crossed_outline(b.footprint_xz, min_area, log)
         if len(b.footprint_xz) < 3:
             continue
         inside = _point_in_poly(pts[:, [0, 2]], b.footprint_xz)
@@ -10321,6 +10527,7 @@ def _roof_y(planes: list[tuple[np.ndarray, float]], x: float, z: float,
 
 
 STANDARD_FACE_COLORS = {
+    "roof_band": np.array([181, 184, 161], np.uint8),
     "wall": np.array([232, 226, 216], np.uint8),   # 浅米白
     "reveal": np.array([232, 226, 216], np.uint8),
     "roof": np.array([98, 102, 106], np.uint8),    # 明显更深的灰
@@ -10526,6 +10733,19 @@ def build_mesh_from_buildings(buildings: list[Building],
         cutouts = []
         for opening in openings:
             x0, y0, x1, y1 = opening["bounds"]
+            if opening["kind"] == "canopy":
+                # Separate closed slab, with its rear edge on the facade.
+                depth = opening["depth_m"]
+                if 0 < x0 < x1 < length and 0 < y0 < y1 < height and depth > 0:
+                    rear = np.array([origin + x*horizontal + y*ey for x, y in
+                                     [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]])
+                    front = rear + depth*outside
+                    add_quad(*rear, "canopy", outward=-outside)
+                    add_quad(*front, "canopy", outward=outside)
+                    for k, direction in enumerate((-ey, horizontal, ey, -horizontal)):
+                        j = (k+1) % 4
+                        add_quad(rear[k], rear[j], front[j], front[k], "canopy", outward=direction)
+                continue
             if 0 < x0 < x1 < length and 0 < y0 < y1 < height:
                 cutouts.append((opening["kind"],
                                 np.array([[x0, y0], [x0, y1], [x1, y1], [x1, y0]])))
@@ -10533,9 +10753,30 @@ def build_mesh_from_buildings(buildings: list[Building],
             return False
         holes = [rect for _, rect in cutouts]
         indices = triangulate_polygon(outer, holes)
+        local = np.concatenate([outer, *holes])
+        if not indices:
+            # Collinear rows of window corners can leave degenerate earcut faces.
+            # Reuse the exact rim vertices and validate the alternative tessellation.
+            try:
+                from shapely import constrained_delaunay_triangles, Polygon, GEOSException
+            except ImportError:
+                return False
+            domain = Polygon(outer, holes)
+            if not domain.is_valid:
+                return False
+            lookup = {tuple(xy): i for i, xy in enumerate(local)}
+            try:
+                triangles = constrained_delaunay_triangles(domain)
+                cells = []
+                for tri in triangles.geoms:
+                    ring = tri.exterior
+                    ids = [lookup[p] for p in ring.coords[:3]]
+                    cells.append(ids if ring.is_ccw else ids[::-1])
+            except (KeyError, GEOSException):
+                return False
+            indices = _validate_polygon_triangles(local, np.asarray(cells), outer, holes)
         if not indices:
             return False
-        local = np.concatenate([outer, *holes])
         wall = origin + local[:, 0, None] * horizontal + local[:, 1, None] * ey
         wall_ids = [add_v(point) for point in wall]
         for i, j, k in indices:
@@ -10572,6 +10813,10 @@ def build_mesh_from_buildings(buildings: list[Building],
                 hr = hr[::-1].copy()
             holes.append(hr)
 
+        if b.span_roof is not None and b.span_index >= 0:
+            from .industrial_roof import emit_span
+            emit_span(b, add_quad)
+            continue
         is_canopy = str(getattr(b, "kind", "building")) == "canopy"
         is_shed = str(getattr(b, "kind", "building")) == "shed"
         if is_shed:
@@ -10631,6 +10876,11 @@ def build_mesh_from_buildings(buildings: list[Building],
                         ring[i], ring[j], b.ground_y, b.eaves_y - b.ground_y, openings):
                     continue
                 add_wall_quad(bot[i], top[i], bot[j], top[j], "wall")
+
+        if b.span_roof is not None:
+            from .industrial_roof import emit_span
+            emit_span(b, add_quad)
+            continue
 
         # 闭合挑檐：soffit + fascia（墙顶到出挑外沿，避免檐下开缝）
         if do_eaves:
@@ -10738,8 +10988,16 @@ def build_mesh_from_buildings(buildings: list[Building],
     V = np.asarray(verts, np.float64)
     F = np.asarray(faces, np.int32)
     T = np.asarray(types, dtype=object)
-    if not wall_openings:
+    # Narrow caps and strips between slope breaks are intentional, including
+    # in the closed mesh used to check camera visibility before cutting windows.
+    if not wall_openings and not any(b.span_roof is not None for b in buildings):
         kept = _sliver_keep_mask(V, F)
+        # A long, low wall is still a boundary. Removing one triangle opens
+        # the ground loop. Keep positive-area wall faces even at high aspect.
+        rejected_walls = (T == "wall") & ~kept
+        if rejected_walls.any():
+            area, _ = _face_areas_aspects(V, F[rejected_walls])
+            kept[rejected_walls] = np.isfinite(area) & (area > 1e-8)
         F, T = F[kept], T[kept]
         if face_owners is not None:
             face_owners[:] = np.asarray(face_owners)[kept].tolist()
@@ -10864,6 +11122,28 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
     if not buildings:
         _log(log, "LOD2：未检出足够大的建筑足迹")
         return None
+    r_up = _rot_align_up(np.asarray(getattr(sfm, "up_vector", [0, 0, 1]), np.float64))
+    if prepared_buildings is not None and detect_prepared_openings:
+        from .config import resolve_image_dir
+        cameras = list(getattr(dense, "cameras", None) or getattr(sfm, "cameras", None) or [])
+        image_dir = resolve_image_dir(sfm, settings)
+        try:
+            from .industrial_roof import refine
+            buildings = refine(buildings, pts, cameras, image_dir, r_up, log, cancel)
+        except Exception as exc:
+            if cancel is not None and cancel.is_set():
+                raise
+            _log(log, f"厂房坡面复核失败，保留原屋面：{exc}")
+        span = buildings[0].span_roof
+        if span is not None and cameras and image_dir:
+            try:
+                from .industrial_bands import detect
+                span.bands = detect(span, cameras, image_dir, r_up, cancel)
+                _log(log, f"多视角确认 {len(span.bands)} 条屋面色带")
+            except Exception as exc:
+                if cancel is not None and cancel.is_set():
+                    raise
+                _log(log, f"屋面色带检测跳过：{exc}")
     p(0.35, f"LOD2：建模 {len(buildings)} 栋")
     owners = []
     V_view, F, N_view, face_types = build_mesh_from_buildings(
@@ -10881,21 +11161,25 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
     use_photo = color_mode in ("photo", "ortho", "texture")
 
     # view Y-up -> ENU for COLMAP texturer
-    r_up = _rot_align_up(np.asarray(getattr(sfm, "up_vector", [0, 0, 1]), np.float64))
     V_enu = V_view @ r_up
     N_enu = N_view @ r_up if len(N_view) == len(V_view) else None
     window_frames = None
+    openings = {}
+    industrial_finish = bool(prepared_buildings is not None and buildings
+                             and getattr(buildings[0], "span_roof", None) is not None)
     if prepared_buildings is not None and detect_prepared_openings:
-        from .config import resolve_image_dir
-        cameras = list(getattr(dense, "cameras", None) or getattr(sfm, "cameras", None) or [])
-        image_dir = resolve_image_dir(sfm, settings)
         if cameras and image_dir is not None:
             from .industrial_facades import detect_openings
             p(0.40, "LOD2：从独立照片确认工厂门窗")
             try:
+                original_mesh = None
+                if buildings is not prepared_buildings:
+                    old_v, old_f, _, _ = build_mesh_from_buildings(
+                        prepared_buildings, settings, use_default_envelope=False)
+                    original_mesh = (old_v @ r_up, old_f, prepared_buildings)
                 openings = detect_openings(V_enu, F, buildings, r_up, cameras, image_dir,
                                            workspace / "facade_evidence", log=log, cancel=cancel,
-                                           points=pts)
+                                           points=pts, original_mesh=original_mesh)
                 if any(openings.values()):
                     from .lod_detail import _DetailMesh
                     frames = _DetailMesh() if settings.lod_detail and not use_photo else None
@@ -10943,7 +11227,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                             or "demo").strip().lower()
                 if _wsrc == "photo" and not getattr(settings, "lod_window_boxes", None):
                     try:
-                        from .photo_windows import detect_for_buildings
+                        from .photo_windows import detect_above_sheds, detect_for_buildings
                         _dbg = str(getattr(settings, "lod_window_debug_dir", "")
                                    or "").strip()
                         _wb = detect_for_buildings(
@@ -10951,7 +11235,17 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                             keep_dir=Path(_dbg) if _dbg else None)
                         if _wb:
                             settings.lod_window_boxes = _wb
-                        else:
+                        _above = detect_above_sheds(sfm, dense, buildings, settings, log=log)
+                        from .config import resolve_image_dir
+                        from .stepped_windows import detect_rows
+                        directory = resolve_image_dir(sfm, settings)
+                        cameras = getattr(dense, "cameras", None) or getattr(sfm, "cameras", None)
+                        for block in buildings:
+                            if getattr(block, "measured_steps", False) and directory and cameras:
+                                _above.update(detect_rows(cameras, directory, block, log))
+                        if _above:
+                            settings.lod_window_boxes = {**_above, **(_wb or {})}
+                        if not _wb and not _above:
                             _log(log, "照片检窗未产出，保留示意窗")
                     except Exception as _wexc:
                         _log(log, f"照片检窗异常，保留示意窗：{_wexc}")
@@ -11015,10 +11309,24 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
             from .lod_materials import estimate
             p(0.70, "LOD2：多视角照片取色")
             try:
+                finishes = None
+                if industrial_finish:
+                    from .industrial_materials import Finishes
+                    finishes = Finishes(cameras)
                 materials, palette, material_report = estimate(
                     V_view @ r_up, F, face_types, np.asarray(owners), cameras,
                     image_dir, palette, cancel=cancel,
-                    cloud=pts[::max(1, len(pts) // 160000)] @ r_up)
+                    cloud=pts[::max(1, len(pts) // 160000)] @ r_up, industrial=finishes)
+                if openings and "glass" in material_report:
+                    from .industrial_frames import glass_color
+                    pane = glass_color(openings, cameras)
+                    if pane:
+                        palette["glass"] = np.asarray(pane["rgb"], np.uint8)
+                        material_report["glass"] = pane
+                if finishes is not None:
+                    changed = finishes.apply(palette, material_report, openings,
+                                             workspace / "facade_evidence" / "views")
+                    _log(log, f"厂房材质：原片表面和整流构件取色 {changed} 组")
                 count = sum(row["source"] == "photos" for row in material_report.values())
                 _log(log, f"LOD2：照片取色 {count}/{len(material_report)} 组，其余采用标准色")
             except Exception as exc:
@@ -11137,6 +11445,11 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
                                  for t in face_types], dtype=bool)
                 if len(_grd) == len(_keep):
                     _keep = _keep | _grd
+                # A stereo-confirmed industrial awning intentionally projects
+                # beyond the footprint. Keep its outer faces with the rear rim.
+                if any(o.get("method") == "stereo_lip" and o["kind"] == "canopy"
+                       for rows in openings.values() for o in rows):
+                    _keep |= np.asarray(face_types) == "canopy"
                 if int(_keep.sum()) >= int(0.5 * len(F)) and int(_keep.sum()) < len(F):
                     _drop = int(len(F) - _keep.sum())
                     F = F[_keep]
@@ -11164,7 +11477,8 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         if not use_photo and len(face_types) == len(F):
             from .lod_detail import write_grouped_obj
             obj2, mtl2 = write_grouped_obj(
-                workspace / "model_detailed.obj", V_view, F, materials, palette=palette)
+                workspace / "model_detailed.obj", V_view, F, materials, palette=palette,
+                industrial=industrial_finish)
             _log(log, f"LOD2.5：材质分组 OBJ {obj2.name} + {mtl2.name}")
     except Exception as exc:
         _log(log, f"LOD2.5 材质 OBJ 跳过：{exc}")
@@ -11183,6 +11497,17 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         "has_ground_plane": False,
         "elapsed_sec": time.time() - t0,
     }
+    if buildings[0].span_roof is not None:
+        span = buildings[0].span_roof
+        meta["industrial_roof"] = {
+            "side_evidence": span.side_evidence,
+            "footprint_xz": np.asarray(buildings[0].footprint_xz).tolist(),
+            "bands": span.bands,
+            "width_m": float(span.width),
+            "depth_m": float(np.ptp(span.knots)),
+            "profile_m": np.column_stack((span.knots - span.knots[0],
+                                          span.levels - buildings[0].ground_y)).tolist(),
+        }
     if not use_photo:
         meta["materials"] = material_report
         if any(row["sources"] for row in material_report.values()):
@@ -11204,7 +11529,7 @@ def run_mesh(sfm, mvs_workspace: Path, dense: DenseResult, workspace: Path,
         pass
     try:
         counts = {k: int((np.asarray(face_types, dtype=object) == k).sum())
-                  for k in ("wall", "roof", "ground", "pavement", "grass",
+                  for k in ("wall", "roof", "roof_band", "ground", "pavement", "grass",
                             "trim", "glass", "parapet", "ledge", "plinth",
                             "door", "fascia", "soffit", "canopy", "shed_roof")}
         meta["face_types"] = {k: v for k, v in counts.items() if v}

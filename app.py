@@ -761,9 +761,9 @@ class MainWindow(QMainWindow):
         self.win_source_combo.addItems(["示意窗格（规则等距）", "照片检窗（实验）"])
         self.win_source_combo.setToolTip(
             "示意窗格：按层高/开间生成等距窗，稳定、不依赖外部模型。\n"
-            "照片检窗：先把每面墙整流成正立面图，用 win_det_heatmaps 的\n"
-            "ResNet18 权重找窗四角，再映回墙面。需要单独的三方推理环境；\n"
-            "环境缺失、无 CUDA 或一个窗都没检出时自动回退示意窗格。")
+            "照片检窗：优先使用 win_det_heatmaps 识别窗户，需要独立推理环境。\n"
+            "棚顶上方也可通过至少三张照片确认暗色窗户，无需额外模型。\n"
+            "没有检出窗户的墙面默认使用示意窗格。两种模式都会避开棚顶遮挡。")
         grid.addWidget(self.win_source_combo, 4, 0, 1, 2)
         self.door_source_combo = QComboBox()
         self.door_source_combo.addItems(["示意门", "照片检门（高置信正门）"])

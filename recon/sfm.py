@@ -58,13 +58,15 @@ def _camera_dict(image, recon) -> dict:
 
 def _sfm_cache_key(image_dir: Path, image_names: list[str], settings) -> str:
     h = hashlib.sha1()
+    h.update(b"fixed-rtk-review-v6")
     if getattr(settings, "night_mode", False):
         h.update(b"night-rtk-pair-v1")
     h.update(str(Path(image_dir).resolve()).encode("utf-8", "replace"))
     for name in image_names:
         h.update(name.encode("utf-8", "replace"))
         try:
-            h.update(str((Path(image_dir) / name).stat().st_size).encode())
+            stat = (Path(image_dir) / name).stat()
+            h.update(f"{stat.st_size}:{stat.st_mtime_ns}".encode())
         except OSError:
             pass
     h.update("|".join(str(x) for x in (
@@ -102,7 +104,7 @@ def save_cache(result: "SfMResult", image_dir: Path, image_names: list[str],
             shutil.rmtree(cache, ignore_errors=True)
         (cache / "sparse").mkdir(parents=True, exist_ok=True)
         shutil.copytree(result.sparse_dir, cache / "sparse" / "0")
-        for name in ("sfm_summary.json", "sparse.ply", "cuda_colmap.log"):
+        for name in ("sfm_summary.json", "sparse.ply", "cuda_colmap.log", "rtk_review.json"):
             src = Path(result.sparse_dir).parent / name
             if src.exists():
                 shutil.copy2(src, cache / name)
@@ -135,7 +137,7 @@ def load_cache(image_dir: Path, image_names: list[str], settings,
             shutil.rmtree(target)
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(sparse0, target)
-        for name in ("sfm_summary.json", "sparse.ply", "cuda_colmap.log"):
+        for name in ("sfm_summary.json", "sparse.ply", "cuda_colmap.log", "rtk_review.json"):
             src = cache / name
             if src.exists():
                 shutil.copy2(src, workspace / name)
@@ -170,6 +172,17 @@ def load_cache(image_dir: Path, image_names: list[str], settings,
 def _sigma_from_capture(meta: dict | None, base_std: float, mode: str) -> float:
     """按单张影像 RTK/GPS 质量映射位置先验 σ（米）。"""
     base = float(max(0.05, base_std))
+    if mode == "day_fixed":
+        if not meta or str(meta.get("rtk_flag")) != "50":
+            return base
+        try:
+            std = [float(meta[k]) for k in ("rtk_std_lat", "rtk_std_lon", "rtk_std_hgt")]
+        except (KeyError, ValueError, TypeError):
+            return base
+        # Use the least precise axis; allow for camera/antenna offsets.
+        if all(math.isfinite(v) and v > 0 for v in std):
+            return max(.02, max(std))
+        return base
     if (mode or "fixed").lower() != "auto" or not meta:
         return base
     is_rtk = bool(meta.get("is_rtk"))
@@ -411,11 +424,135 @@ def _night_rtk_pair(settings, init_ids, metadata, count):
                 >= max(10, 0.8 * count))
 
 
+def _rtk_reasons(fit, fixed_count, registered):
+    reasons = []
+    n = fit["registered"]
+    if n < max(10, .9*fixed_count, .8*registered):
+        reasons.append("固定解覆盖不足")
+    rmse = fit["camera_rmse"]
+    if rmse is None or not math.isfinite(rmse):
+        reasons.append("相机残差不可用")
+    else:
+        if rmse > 2:
+            reasons.append("RMSE 超过 2 米")
+        if fit["inliers"] < .9*n:
+            reasons.append("1 米内点不足 90%")
+        if fit.get("camera_max_error", 0) > 5:
+            reasons.append("单张偏差超过 5 米")
+    return reasons
+
+
 def _night_rtk_ok(fit, fixed_count):
-    """Reject partial flight strips even when their local residual is small."""
-    return bool(fit and fit["registered"] >= 0.9 * fixed_count
-                and math.isfinite(fit["camera_rmse"]) and fit["camera_rmse"] <= 2.0
-                and fit["inliers"] >= 0.90 * fit["registered"])
+    return bool(fit and not _rtk_reasons(fit, fixed_count, fit["registered"]))
+
+
+def _rtk_review(errors, fixed_count, registered):
+    """Evaluate only fixed RTK positions, including the worst individual pose."""
+    values = np.asarray(list(errors.values()), dtype=float)
+    valid = bool(len(values) and np.isfinite(values).all())
+    rmse = float(np.sqrt(np.mean(values**2))) if valid else None
+    maximum = float(values.max()) if valid else None
+    inliers = int(np.count_nonzero(values <= 1.0))
+    fit = dict(registered=len(values), inliers=inliers, camera_rmse=rmse,
+               camera_max_error=maximum,
+               errors_m={k:v if math.isfinite(v) else None for k,v in errors.items()})
+    fit["reasons"] = _rtk_reasons(fit, fixed_count, registered)
+    return fit
+
+
+def _alternate_heading_pair(names, metadata, primary):
+    """Choose a fixed-RTK pair from another flight direction when available."""
+    by_name = {m["file"]: m for m in metadata}
+    try:
+        heading = float(by_name[primary["image1"]]["gimbal_yaw"])
+    except (KeyError, TypeError, ValueError):
+        return {}
+    other = []
+    for name in names:
+        m = by_name.get(name, {})
+        if str(m.get("rtk_flag")) != "50" or name in (primary["image1"],primary["image2"]):
+            continue
+        try:
+            delta = (float(m["gimbal_yaw"])-heading+180)%360-180
+        except (KeyError,TypeError,ValueError):
+            continue
+        if abs(delta) >= 45:
+            other.append(name)
+    return dji.choose_initial_pair(other,metadata)
+
+
+def _visual_support(model):
+    """Do not accept a tightly constrained position-only solution."""
+    tracks = [int(im.num_points3D) for im in model.images.values() if im.has_pose]
+    error = np.array([p.error for p in model.points3D.values()], dtype=float)
+    valid = bool(error.size and np.isfinite(error).all() and (error>=0).all())
+    mean = float(np.mean(error)) if valid else None
+    p90 = float(np.percentile(error,90)) if valid else None
+    minimum = min(tracks,default=0)
+    return dict(min_points=minimum,mean_px=mean,p90_px=p90,
+                passed=bool(valid and minimum>=30 and mean<=1.5 and p90<=3.))
+
+
+def _validated_mapping(model, fixed, attempt, workspace, *, forced, night,
+                       fix_focal, log, cancel, other_pair=None, adaptive=False):
+    """Write each decision before retrying or handing a model to dense reconstruction."""
+    report = dict(fixed=len(fixed), attempts=[], accepted=None)
+    path = workspace / "rtk_review.json"
+    minimum = .9 * model.num_reg_images()
+    retries = [("initial", forced, 0)]
+    if night:
+        retries.extend([("rtk_retry_pair", True, 1), ("rtk_retry_pair_alt", True, 2),
+                        ("rtk_retry_auto", False, 3)])
+        if other_pair:
+            retries.append(("rtk_retry_heading", True, 4))
+        if adaptive:
+            retries.extend([("rtk_retry_sigma", True, 1), ("rtk_retry_sigma_alt", True, 2)])
+    else:
+        retries.extend([("rtk_retry_auto", False, 1), ("rtk_retry_seed", forced, 2)])
+        if adaptive:
+            retries.extend([("rtk_retry_sigma", forced, 1), ("rtk_retry_sigma_alt", False, 2)])
+    for tag, use_pair, seed in retries:
+        if cancel is not None and cancel.is_set():
+            raise RuntimeError("用户取消")
+        opts = dict(refine_focal=not fix_focal, force_pair=use_pair, seed=seed)
+        if tag == "rtk_retry_heading":
+            opts["pair"] = other_pair
+        candidate = model if not seed else attempt(tag, **opts)
+        count = int(candidate.num_reg_images()) if candidate is not None else 0
+        row = dict(tag=tag, model_images=count)
+        if tag == "rtk_retry_heading":
+            row["pair"] = other_pair
+        if count < minimum:
+            row["reasons"] = ["无模型或注册数量下降超过 10%"]
+        else:
+            try:
+                fit = dji.align_reconstruction_to_gps(
+                    candidate, fixed, apply_transform=False, include_errors=True)
+                row.update(_rtk_review(fit.get("errors_m", {}), len(fixed), count))
+                if tag.startswith("rtk_retry_sigma"):
+                    row["visual"] = _visual_support(candidate)
+                    if not row["visual"]["passed"]:
+                        row["reasons"].append("三维点支撑或重投影精度不足")
+            except Exception as exc:
+                row["reasons"] = [f"无法计算相机残差 {exc}"]
+        report["attempts"].append(row)
+        if not row["reasons"]:
+            report["accepted"] = tag
+        path.write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),encoding="utf8")
+        if log:
+            detail = ""
+            if row.get("camera_rmse") is not None:
+                worst = max(row["errors_m"],key=row["errors_m"].get)
+                detail = (f"RMSE={row['camera_rmse']:.3f}m，内点 {row['inliers']}/{row['registered']}，"
+                          f"最大 {row['camera_max_error']:.2f}m（{worst}）")
+            verdict = "、".join(row["reasons"]) or "通过"
+            if row["reasons"] and len(report["attempts"]) < len(retries):
+                verdict += "，自动重试建图"
+            log(f"空三 RTK 复核 {tag}：{detail} {verdict}")
+        if not row["reasons"]:
+            return candidate, {k:row[k] for k in (
+                "tag","camera_rmse","camera_max_error","registered","inliers")}, fit
+    raise RuntimeError("空三 RTK 复核未通过：重试后仍无法确认相机位置，已在稠密重建前停止。")
 
 
 def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
@@ -604,6 +741,7 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         database = pycolmap.Database.open(db)
 
     init_ids = {}
+    other_pair = None
     if image_mode and init_pair:
         try:
             init_ids = {
@@ -612,6 +750,16 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
             }
         except Exception:
             init_ids = {}
+        if _night_rtk_pair(settings, init_ids, capture_metadata, len(images)):
+            try:
+                alt = _alternate_heading_pair(names,capture_metadata,init_pair)
+                if alt:
+                    other_pair = dict(alt,
+                        id1=int(database.read_image_with_name(alt["image1"]).image_id),
+                        id2=int(database.read_image_with_name(alt["image2"]).image_id))
+            except Exception as exc:
+                if log:
+                    log(f"备用航向像对不可用：{exc}")
     try:
         has_focal_prior = all(bool(c.has_prior_focal_length)
                               for c in database.read_all_cameras())
@@ -657,7 +805,8 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if log and fix_focal:
         log("影像 EXIF 有焦距先验：建图阶段固定焦距（避免焦距漂移）")
 
-    def build_opts(refine_focal: bool, force_pair: bool, relax: bool = False, seed=0):
+    def build_opts(refine_focal: bool, force_pair: bool, relax: bool = False, seed=0,
+                   pair=None, adaptive=False):
         o = pycolmap.IncrementalPipelineOptions()
         o.num_threads = cpu
         o.multiple_models = False
@@ -679,39 +828,56 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         o.mapper.filter_max_reproj_error = 4.0
         if force_pair and image_mode and init_ids:
             try:
-                o.init_image_id1 = init_ids["id1"]
-                o.init_image_id2 = init_ids["id2"]
+                o.init_image_id1 = (pair or init_ids)["id1"]
+                o.init_image_id2 = (pair or init_ids)["id2"]
                 o.init_num_trials = 1
             except Exception:
                 pass
         if relax:
             o.mapper.init_min_num_inliers = 40 if settings.night_mode else 60
         # 夜间/强制空间先验：WGS84 先验已转局部 ENU，作为位置软约束参与 BA
-        if night_pair:
+        if night_pair or seed:
             o.random_seed = seed
-        force_prior = explicit_prior or night_pair
+        force_prior = explicit_prior or night_pair or adaptive
         o.use_prior_position = force_prior
-        o.use_robust_loss_on_prior_position = force_prior
+        o.use_robust_loss_on_prior_position = force_prior and not adaptive
         if force_prior:
             o.prior_position_loss_scale = 1.0
         return o
 
-    def attempt(tag: str, refine_focal: bool, force_pair: bool, seed=0):
+    def attempt(tag: str, refine_focal: bool, force_pair: bool, seed=0, pair=None):
+        if tag == "rtk_retry_sigma":
+            # Daytime priors may still be WGS84. The night path already uses ENU.
+            if log:
+                log("空三：按逐张定位精度加权，采用平方损失，追加三维点和重投影复核")
+            prior_summary["adaptive"] = _prepare_prior_positions(
+                db, float(getattr(settings,"prior_position_std_m",1.0)), log=log,
+                sigma_mode="auto" if night_pair else "day_fixed",
+                capture_by_name=cap_by_name if night_pair else
+                {m["file"]: m for m in fixed_rtk})
+        required_priors = max(10, .8*len(images)) if night_pair else len(images)
+        if tag.startswith("rtk_retry_sigma") and prior_summary["adaptive"]["changed"] < required_priors:
+            if log:
+                log("空三：可更新的位置先验不足，跳过本次尝试")
+            return None
         root = workspace / f"_sfm_try_{tag}"
         if root.exists():
             shutil.rmtree(root, ignore_errors=True)
         root.mkdir(parents=True, exist_ok=True)
         if log:
-            suffix = f"，随机种子={seed}" if night_pair else ""
+            suffix = f"，随机种子={seed}" if night_pair or seed else ""
+            if pair:
+                suffix += f"，备用航向 {pair['image1']} / {pair['image2']}"
             log(f"建图尝试 {tag}：焦距={'refine' if refine_focal else 'fixed'}，"
                 f"初始像对={'forced' if force_pair and init_ids else 'auto'}{suffix}")
+        kwargs = dict(seed=seed, pair=pair, adaptive=tag.startswith("rtk_retry_sigma"))
         out = pycolmap.incremental_mapping(db, frame_dir, root,
-                                           build_opts(refine_focal, force_pair, seed=seed))
+                                           build_opts(refine_focal, force_pair, **kwargs))
         if not out:
             if log:
                 log(f"建图尝试 {tag} 无模型，放宽初始化门限再试")
             out = pycolmap.incremental_mapping(db, frame_dir, root,
-                                               build_opts(refine_focal, force_pair, relax=True, seed=seed))
+                                               build_opts(refine_focal, force_pair, relax=True, **kwargs))
         if not out:
             shutil.rmtree(root, ignore_errors=True)
             return None
@@ -772,71 +938,54 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
     if image_mode and capture_metadata:
         if progress:
             progress(0.86, "RTK 地理配准")
-        fixed_rtk = [m for m in capture_metadata if str(m.get("rtk_flag")) == "50"]
-        if len(fixed_rtk) >= max(10, 0.8 * len(images)):
-            def check_rtk(model):
-                try:
-                    fit = dji.align_reconstruction_to_gps(model, fixed_rtk,
-                                                           apply_transform=False)
-                except Exception as exc:
-                    if log:
-                        log(f"空三 RTK 复核无法计算：{exc}")
-                    return None
-                n = fit.get("registered", 0)
-                if n < max(10, 0.8 * model.num_reg_images()):
-                    return None
-                return fit
-
-            def poor_rtk(fit):
-                if night_pair:
-                    return not _night_rtk_ok(fit, len(fixed_rtk))
-                return (fit is not None and fit["camera_rmse"] > 2.0
-                        and fit["inliers"] < 0.90 * fit["registered"])
-
-            fit = check_rtk(recon)
-            if poor_rtk(fit):
-                if log and fit is None:
-                    log("夜景空三 RTK 复核无法计算，自动重试建图")
-                elif log:
-                    log(f"空三 RTK 复核：RMSE={fit['camera_rmse']:.2f}m，"
-                        f"内点 {fit['inliers']}/{fit['registered']}，自动重试建图")
-                min_retry_reg = max(min_reg, 0.90 * registered)
-                retries = ([("rtk_retry_pair", True)] if use_forced else [])
-                if night_pair:
-                    retries.append(("rtk_retry_pair_alt", True))
-                retries.append(("rtk_retry_auto", False))
-                for seed, (tag, forced) in enumerate(retries, 1):
-                    if cancel is not None and cancel.is_set():
-                        raise RuntimeError("用户取消")
-                    alternative = attempt(tag, refine_focal=not fix_focal, force_pair=forced, seed=seed)
-                    if alternative is None or alternative.num_reg_images() < min_retry_reg:
-                        continue
-                    candidate = check_rtk(alternative)
-                    if log and candidate is not None:
-                        log(f"空三 RTK 复核 {tag}：RMSE={candidate['camera_rmse']:.2f}m，"
-                            f"内点 {candidate['inliers']}/{candidate['registered']}")
-                    if candidate is not None and not poor_rtk(candidate):
-                        recon = alternative
-                        fit = candidate
-                        registered = int(recon.num_reg_images())
-                        break
-                else:
-                    raise RuntimeError("空三 RTK 复核未通过：重试后仍无法确认相机位置，已在稠密重建前停止。")
-            if night_pair:
-                prior_summary["check"] = {k: fit[k] for k in ("camera_rmse", "inliers", "registered")}
-                if log:
-                    log(f"夜景空三 RTK 复核通过，RMSE={fit['camera_rmse']:.3f}m，"
-                        f"内点 {fit['inliers']}/{fit['registered']}")
+        selected = set(names)
+        fixed_rtk = [m for m in capture_metadata if str(m.get("rtk_flag")) == "50"
+                     and m.get("file") in selected]
+        guarded = len(fixed_rtk) >= max(10, .8*len(images))
+        if guarded:
+            try:
+                recon, check, approved = _validated_mapping(
+                    recon, fixed_rtk, attempt, workspace, forced=use_forced, night=night_pair,
+                    fix_focal=fix_focal, log=log, cancel=cancel, other_pair=other_pair,
+                    adaptive=not explicit_prior and (night_pair or (
+                        not settings.night_mode and len(fixed_rtk) == len(images)
+                        and {m["file"] for m in fixed_rtk} == selected)))
+            except Exception:
+                if cuda_meta is not None:
+                    cuda_colmap.cleanup(cuda_meta)
+                raise
+            registered = int(recon.num_reg_images())
+            prior_summary["check"] = check
+        elif log:
+            log(f"空三 RTK 复核跳过：固定解 {len(fixed_rtk)}/{len(images)}，需至少 10 张且覆盖 80%")
         try:
-            geo = dji.align_reconstruction_to_gps(recon, capture_metadata)
-            if night_pair and not geo.get("georeferenced"):
-                raise ValueError(geo.get("reason", "未生成地理配准"))
+            if guarded:
+                errors = dji.apply_reviewed_alignment(recon, fixed_rtk, approved)
+                final = _rtk_review(errors, len(fixed_rtk), registered)
+                review_path = workspace / "rtk_review.json"
+                report = json.loads(review_path.read_text(encoding="utf8"))
+                report["final"] = final
+                if final["reasons"]:
+                    report["accepted"] = None
+                review_path.write_text(json.dumps(report,ensure_ascii=False,indent=2,allow_nan=False),
+                                       encoding="utf8")
+                if final["reasons"]:
+                    raise ValueError("、".join(final["reasons"]))
+                geo = {k:v for k,v in approved.items() if k!="errors_m"}
+                geo["rtk_fixed_only"] = True
+                if night_pair and log:
+                    log(f"夜景空三 RTK 复核通过，RMSE={final['camera_rmse']:.3f}m，"
+                        f"内点 {final['inliers']}/{final['registered']}")
+            else:
+                geo = dji.align_reconstruction_to_gps(recon, capture_metadata)
             if log and geo.get("georeferenced"):
                 log(f"RTK 对齐：scale={geo['scale']:.5f}，"
                     f"相机中心 RMSE={geo['camera_rmse']:.3f}m（{geo['registered']} 张）")
         except Exception as exc:
-            if night_pair:
-                raise RuntimeError("夜景空三 RTK 最终对齐失败") from exc
+            if guarded:
+                if cuda_meta is not None:
+                    cuda_colmap.cleanup(cuda_meta)
+                raise RuntimeError(f"空三 RTK 最终对齐失败，稠密重建已停止：{exc}") from exc
             if log:
                 log(f"RTK 对齐失败，保留 COLMAP 相对坐标：{exc}")
             geo = {"georeferenced": False, "reason": str(exc)}
@@ -869,7 +1018,7 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         if log:
             log("CUDA 前端完成；稀疏建图/BA 使用 PyCOLMAP CPU")
 
-    cams = sorted([_camera_dict(im, recon) for im in recon.images.values()],
+    cams = sorted([_camera_dict(im, recon) for im in recon.images.values() if im.has_pose],
                   key=lambda d: d["name"])
     registered_names = [str(c["name"]) for c in cams]
     reg_set = set(registered_names)

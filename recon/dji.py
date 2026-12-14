@@ -474,7 +474,8 @@ def local_enu(metadata: list[dict]) -> tuple[np.ndarray, dict]:
 
 def align_reconstruction_to_gps(recon, metadata: list[dict],
                                 ransac_error: float = 1.0, *,
-                                apply_transform: bool = True) -> dict:
+                               apply_transform: bool = True,
+                               include_errors: bool = False) -> dict:
     """把 SfM 重建对齐到 RTK ENU，并返回精度统计。
 
     SfM（即使使用 COLMAP pose prior）常常仍有一个整体 Sim3 偏移；
@@ -484,6 +485,8 @@ def align_reconstruction_to_gps(recon, metadata: list[dict],
     by_name = {m["file"]: m for m in metadata}
     names, C, G = [], [], []
     for im in recon.images.values():
+        if not im.has_pose:
+            continue
         m = by_name.get(im.name)
         if not m:
             continue
@@ -508,7 +511,6 @@ def align_reconstruction_to_gps(recon, metadata: list[dict],
         if not result:
             raise RuntimeError("estimate_sim3d_robust returned None")
         sim = result["tgt_from_src"]
-        inliers = int(result["num_inliers"])
     except Exception as exc:
         # 兜底：非鲁棒最小二乘
         from .mvs import _rot_align_up  # 不用于这里，仅避免循环导入问题
@@ -524,7 +526,6 @@ def align_reconstruction_to_gps(recon, metadata: list[dict],
         scale = float((S * np.diag(D)).sum() / max((X * X).sum() / len(C), 1e-12))
         t = mu_g - scale * (R @ mu_c)
         sim = pycolmap.Sim3d(float(scale), pycolmap.Rotation3d(R), t)
-        inliers = len(C)
     Cs = sim * C
     if apply_transform:
         recon.transform(sim)
@@ -538,9 +539,33 @@ def align_reconstruction_to_gps(recon, metadata: list[dict],
         "camera_rmse": float(np.sqrt(np.mean(err ** 2))),
         "camera_mae": float(np.mean(err)),
         "camera_max_error": float(err.max()),
-        "inliers": inliers,
+        "inliers": int(np.count_nonzero(err <= ransac_error)),
+        **({"errors_m": dict(zip(names, err.tolist()))} if include_errors else {}),
         "registered": len(Cs),
     }
+
+
+def apply_reviewed_alignment(recon, metadata, fit):
+    """Apply the accepted Sim3 once and remeasure the actual transformed cameras."""
+    import pycolmap
+    sim = pycolmap.Sim3d(float(fit["scale"]), pycolmap.Rotation3d(np.asarray(fit["rotation"])),
+                         np.asarray(fit["translation"]))
+    recon.transform(sim)
+    by_name = {m["file"]: m for m in metadata}
+    origin = fit["origin"]
+    east = 111320.0 * math.cos(math.radians(origin["lat"]))
+    errors = {}
+    for im in recon.images.values():
+        if not im.has_pose or im.name not in fit["errors_m"]:
+            continue
+        m = by_name[im.name]
+        target = np.array([(m["lon"]-origin["lon"])*east,
+                           (m["lat"]-origin["lat"])*110540.,
+                           m["abs_alt"]-origin["alt"]])
+        errors[im.name] = float(np.linalg.norm(im.projection_center()-target))
+    if errors.keys() != fit["errors_m"].keys():
+        raise ValueError("对齐前后相机集合不一致")
+    return errors
 
 
 def camera_rotation_from_gimbal(yaw_deg: float, pitch_deg: float,

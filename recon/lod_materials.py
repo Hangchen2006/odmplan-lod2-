@@ -5,7 +5,7 @@ import numpy as np
 
 from . import lod2_ortho_tex as ortho
 
-_SURFACES = {"wall", "roof", "shed_roof", "canopy", "door", "glass",
+_SURFACES = {"wall", "roof", "roof_band", "shed_roof", "canopy", "door", "glass",
              "pavement", "grass", "ground"}
 _GROUND = {"grass", "ground", "pavement"}
 _BUDGET = 800
@@ -27,7 +27,7 @@ def _samples(vertices, faces, types, owners):
         bary = .05 + .85 * rng.dirichlet([1., 1., 1.], len(tri))
         points.append(np.einsum("ij,ijk->ik", bary, vertices[faces[tri]]))
         n = normals[tri].copy()
-        if key[0] in _GROUND | {"roof", "shed_roof", "canopy"}:
+        if key[0] in _GROUND | {"roof", "roof_band", "shed_roof", "canopy"}:
             n[n[:, 2] < 0] *= -1
         directions.append(n)
         indices.append(key)
@@ -148,7 +148,7 @@ def _paving_zones(faces, areas, pavement_views):
 
 
 def estimate(vertices, faces, types, owners, cameras, image_dir, palette, cancel=None,
-             cloud=None):
+             cloud=None, industrial=None):
     """Input in ENU. Return material labels separate from semantic face types."""
     from PIL import Image
 
@@ -158,7 +158,7 @@ def estimate(vertices, faces, types, owners, cameras, image_dir, palette, cancel
     selected = _rank_views(points, normals, cameras, image_dir, cancel)
     # Only building envelopes occlude. Small trim and schematic glazing must
     # not cast fake shadows on the samples.
-    shell = faces[np.isin(types, ["wall", "roof", "shed_roof", "canopy", "parapet", "door", "glass"])]
+    shell = faces[np.isin(types, ["wall", "roof", "roof_band", "shed_roof", "canopy", "parapet", "door", "glass"])]
     for path, (cam, center, groups) in selected.items():
         if cancel is not None and cancel.is_set():
             raise RuntimeError("用户取消")
@@ -177,11 +177,20 @@ def estimate(vertices, faces, types, owners, cameras, image_dir, palette, cancel
         vis &= (normals * delta).sum(axis=1) > .32 * np.linalg.norm(delta, axis=1)
         if cloud is not None and len(cloud):
             _cloud_visibility(cloud, cam, u, v, z, vis)
+        native = None
         for i in groups:
             start = i * _BUDGET
             ids = np.flatnonzero(vis[start:start+_BUDGET]) + start
             if len(ids) < 24:
                 continue
+            if industrial is not None and keys[i][0] in {"wall", "roof", "roof_band"}:
+                if native is None:
+                    native = ortho._imread_rgb(path)
+                if native is not None:
+                    ix = (u[ids]*native.shape[1]/w).astype(int)
+                    iy = (v[ids]*native.shape[0]/h).astype(int)
+                    unique = np.unique(iy*native.shape[1]+ix)
+                    industrial.observe(keys[i], cam, native.reshape(-1, 3)[unique])
             x = (u[ids] * image.shape[1] / w).astype(int)
             y = (v[ids] * image.shape[0] / h).astype(int)
             pixels, first = np.unique(y * image.shape[1] + x, return_index=True)

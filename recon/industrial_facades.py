@@ -52,8 +52,60 @@ def _wall_offset(points, a, unit, length, base, height, *, allow_inset=False):
     return offset
 
 
+def _wall_gradient(points, a, unit, length, base, height):
+    """Fit a small angular correction for rectification only, in wall coordinates."""
+    if length < 36 or height < 6:
+        return None
+    y = points[:,1]-base
+    delta = points[(y>2.5)&(y<height-2)][:,[0,2]]-a
+    u,depth = delta@unit,delta@np.array([unit[1],-unit[0]])
+    near = abs(depth)<1.5
+    u,depth = u[near],depth[near]
+    anchors = []
+    for station in np.arange(4,length-3,6):
+        samples = depth[abs(u-station)<3]
+        counts,edges = np.histogram(samples,np.linspace(-1.5,1.5,31))
+        peak = counts.argmax()
+        if counts[peak] >= max(40,2.8*counts.mean()):
+            anchors.append((station,edges[peak]+.05))
+    if len(anchors)<6:
+        return None
+    t,d = np.array(anchors).T
+    slope,offset = np.polyfit(t,d,1)
+    ok = abs(d-t*slope-offset)<.15
+    if ok.sum()<max(6,.8*len(d)) or np.ptp(t[ok])<.32*length:
+        return None
+    slope,offset = np.polyfit(t[ok],d[ok],1)
+    if (abs(slope)*np.ptp(t[ok])<.40 or abs(slope)>.025
+            or max(abs(offset),abs(offset+slope*length))>2):
+        return None
+    return float(offset),float(slope)
+
+
+def _wall_segments(previous, current):
+    """Map old tiles to the same world positions. Never transfer a displaced wall."""
+    shifts, extra = {}, {}
+    for bi, (old, new) in enumerate(zip(previous, current)):
+        if new.kind != "building":
+            continue
+        before, after = _ccw(old.footprint_xz), _ccw(new.footprint_xz)
+        for ei, (a, b) in enumerate(zip(after, np.roll(after, -1, axis=0))):
+            key = (bi, ei)
+            length = np.linalg.norm(b - a)
+            axis = (b - a) / length
+            ends = before[[ei, (ei + 1) % len(before)]] - a
+            start, stop = ends @ axis
+            if (np.max(abs(ends @ [axis[1], -axis[0]])) > .01
+                    or start < -.01 or stop > length + .01 or stop <= start):
+                extra[key] = [(0., length)]
+                continue
+            shifts[key] = max(0., start)
+            extra[key] = [(l, r) for l, r in [(0., start), (stop, length)] if r-l > .5]
+    return shifts, extra
+
+
 def _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, cancel=None,
-           *, measured=None):
+           *, measured=None, segments=None, retained=None):
     centers = np.asarray([_camera_center(camera) for camera in cameras])
     depths = {}
     records = {}
@@ -70,6 +122,8 @@ def _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, 
         height = building.eaves_y - building.ground_y
         midpoint = poly.mean(axis=0)
         for ei, (a, b) in enumerate(zip(poly, np.roll(poly, -1, axis=0))):
+            if retained is not None and (bi, ei) not in retained:
+                continue
             length = float(np.linalg.norm(b - a))
             unit = (b - a) / length
             along = np.array([unit[0], 0, unit[1]]) @ rotation
@@ -83,7 +137,8 @@ def _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, 
                 if offset is None:
                     continue
                 origin += normal * offset
-            for u0, u1 in _tiles(length, 22.0):
+            spans = [(0., length)] if segments is None else segments.get((bi, ei), [])
+            for u0, u1 in ((l+x, l+y) for l,r in spans for x,y in _tiles(r-l, 22.0)):
                 for y0, y1 in _tiles(height, 10.0):
                     if cancel is not None and cancel.is_set():
                         raise RuntimeError("用户取消")
@@ -137,7 +192,7 @@ def _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, 
                               for dim in projection[:2]]
                         rgb = cv2.remap(image, *uv, cv2.INTER_LINEAR, borderValue=(155, 155, 155))
                         prefix = "shutter" if measured is not None else "view"
-                        name = f"{prefix}_{len(records):04}"
+                        name = f"{prefix}_{'extra_' if segments is not None else ''}{len(records):04}"
                         encoded, jpeg = cv2.imencode(".jpg", rgb[..., ::-1],
                                                       [cv2.IMWRITE_JPEG_QUALITY, 94])
                         if not encoded:
@@ -288,7 +343,7 @@ def _confirm(views, raw, cameras, *, planes=None):
 
 
 def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, output,
-                    log=None, cancel=None, *, keep_views=False, points=None):
+                    log=None, cancel=None, *, keep_views=False, points=None, original_mesh=None):
     """Return confirmed wall-local rectangles indexed by building and edge."""
     notify = log or (lambda _message: None)
     python = find_door_python()
@@ -298,15 +353,30 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output, prefix="views_") as staging:
         directory = output if keep_views else Path(staging)
-        views = _views(vertices, faces, buildings, rotation, cameras, image_dir, directory, cancel)
+        source_v, source_f, source = (vertices, faces, buildings) if original_mesh is None else original_mesh
+        shifts, extra = _wall_segments(source, buildings) if original_mesh is not None else ({}, {})
+        def collect(measured=None):
+            base = _views(source_v, source_f, source, rotation, cameras, image_dir,
+                          directory, cancel, measured=measured,
+                          retained=shifts if original_mesh is not None else None)
+            if original_mesh is None:
+                return base
+            remapped = {name: (edge, camera, start+shifts[edge], *rest)
+                        for name, (edge, camera, start, *rest) in base.items() if edge in shifts}
+            remapped.update(_views(vertices, faces, buildings, rotation, cameras, image_dir,
+                                   directory, cancel, measured=measured, segments=extra))
+            return remapped
+        views = collect()
         measured = {}
         window_offsets = {}
         if points is not None:
-            for bi, building in enumerate(buildings):
+            for bi, building in enumerate(source):
                 if building.kind != "building":
                     continue
                 ring = _ccw(np.asarray(building.footprint_xz))
                 for ei, (a, b) in enumerate(zip(ring, np.roll(ring, -1, axis=0))):
+                    if original_mesh is not None and (bi, ei) not in shifts:
+                        continue
                     length = np.linalg.norm(b - a)
                     offset = _wall_offset(points, a, (b - a) / length, length,
                                           building.ground_y, building.eaves_y - building.ground_y,
@@ -316,8 +386,7 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
                         if offset > 0:
                             measured[bi, ei] = offset
         if measured:
-            views.update(_views(vertices, faces, buildings, rotation, cameras, image_dir,
-                                directory, cancel, measured=measured))
+            views.update(collect(measured))
             notify(f"工厂卷帘门：按点云实测墙面复核 {len(measured)} 面墙")
         notify(f"工厂立面门窗：{len(views)} 张独立视角整流分块")
         if not views:
@@ -326,7 +395,7 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
                         if not name.startswith("shutter_") and y1 - dy * valid.shape[0] <= 1.35]
         (directory / "ground_tiles.json").write_text(json.dumps(ground_tiles), encoding="utf-8")
         result = _run([python, str(REPO / "tools" / "detect_facade_openings.py"), str(directory)],
-                      cwd=REPO, env=_door_env(), timeout=900)
+                      cwd=REPO, env=_door_env(), timeout=max(900, 4 * len(views)))
         if result.returncode:
             raise RuntimeError(result.stderr[-1200:] or f"检测器退出码 {result.returncode}")
         raw = json.loads((directory / "detections.json").read_text(encoding="utf-8"))
@@ -334,21 +403,55 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
         openings, candidates = _confirm(views, raw, cameras, planes=planes)
         recovered = sum("plane_iou" in row for rows in openings.values() for row in rows)
         notify(f"工厂立面：实测墙面复核新增 {recovered} 扇双视角窗")
+        canopies = {}
+        rejected = []
+        if buildings and getattr(buildings[0], "span_roof", None) is not None:
+            from .industrial_frames import recover
+            from .industrial_awnings import separate
+            try:
+                gradients = {}
+                if points is not None:
+                    hall = buildings[0]
+                    ring = _ccw(hall.footprint_xz)
+                    for ei,(a,b) in enumerate(zip(ring,np.roll(ring,-1,axis=0))):
+                        length = np.linalg.norm(b-a)
+                        unit = (b-a)/length
+                        if abs(unit@hall.span_roof.axes[0])<.999:
+                            continue
+                        fit = _wall_gradient(points,a,unit,length,hall.ground_y,
+                                             hall.eaves_y-hall.ground_y)
+                        if fit:
+                            gradients[0,ei] = fit
+                            notify(f"厂房实测墙线：整流沿墙纠偏 {fit[1]*length:.2f} m")
+                counts = recover(buildings[0], cameras, rotation, image_dir,
+                                 directory, window_offsets, openings, cancel, canopies=canopies,
+                                 gradients=gradients)
+                notify(f"厂房连续窗列：独立视角复核新增 {sum(n for _,n in counts.values())} 扇窗")
+            except Exception as exc:
+                if cancel is not None and cancel.is_set():
+                    raise
+                notify(f"厂房连续窗列复核跳过：{exc}")
+            rejected = separate(openings, canopies, views, directory)
+            roofs = [cap for group in canopies.values() for cap in group]
+            notify(f"厂房雨棚：双视角测得 {len(roofs)} 处，关联可见门洞 "
+                   f"{sum('door_bounds' in c for c in roofs)} 处，门框证据不足排除 {len(rejected)} 处")
+            (output / "rejected_doors.json").write_text(json.dumps(rejected, indent=2), encoding="utf8")
         payload = []
         for (bi, ei), rows in openings.items():
-            if not rows:
+            if not rows and not canopies.get((bi, ei)):
                 continue
             building = buildings[bi]
             ring = _ccw(np.asarray(building.footprint_xz))
             payload.append({"building": bi, "edge": ei, "ground_y": building.ground_y,
                             "shutter_wall_offset_m": measured.get((bi, ei)),
-                            "start_xz": ring[ei].tolist(),
+                            "canopies": canopies.get((bi, ei), []), "start_xz": ring[ei].tolist(),
                             "end_xz": ring[(ei + 1) % len(ring)].tolist(), "openings": rows})
         if payload and not keep_views:
             evidence = output / "views"
             evidence.mkdir(exist_ok=True)
-            for name in {view["tile"] for wall in payload for row in wall["openings"]
-                         for view in row["views"]}:
+            saved = [row for wall in payload for row in wall["openings"]+wall["canopies"]]
+            saved.extend(item["detection"] for item in rejected)
+            for name in {view["tile"] for row in saved for view in row["views"]}:
                 shutil.copy2(directory / f"{name}.jpg", evidence / f"{name}.jpg")
         (output / "openings.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                                               encoding="utf-8")
@@ -360,5 +463,7 @@ def detect_openings(vertices, faces, buildings, rotation, cameras, image_dir, ou
                               for kind, b, s, cam, name, box in items]
             (output / "candidates.json").write_text(json.dumps(raw_candidates, indent=2), encoding="utf-8")
     counts = [p["kind"] for rows in openings.values() for p in rows]
+    for key, roofs in canopies.items():
+        openings.setdefault(key, []).extend(roofs)
     notify(f"工厂立面门窗：多视角确认 {counts.count('door')} 扇门、{counts.count('window')} 扇窗")
     return openings

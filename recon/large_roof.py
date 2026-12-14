@@ -84,12 +84,17 @@ def _adjacent_roof(top: np.ndarray, bottom: np.ndarray, observed: np.ndarray,
         _, labels, stats, _ = components(band)
         for index in np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] >= 120) + 1:
             support = band & (labels == index)
-            score = int(support.sum())
-            if score < 120 or (best is not None and score <= best[0]):
+            cells = int(support.sum())
+            if cells < 120:
                 continue
             core_lo, core_hi = np.asarray(_supported_bounds(uv[support])).T
             width, length = sorted(core_hi - core_lo)
-            if width < 5 or length < max(25, 3 * width) or score < 0.55 * width * length:
+            if width < 5 or length < max(25, 3 * width) or cells < 0.55 * width * length:
+                continue
+            # Rank by supported volume so an extensive low shed does not
+            # displace a prominent narrow building in a wider survey.
+            score = cells * (float(np.median(top[support])) - ground)
+            if best is not None and score <= best[0]:
                 continue
             best = score, level, support
 
@@ -125,6 +130,69 @@ def _adjacent_roof(top: np.ndarray, bottom: np.ndarray, observed: np.ndarray,
     if roof - base < 4.0:
         return None
     return _block(_ring(roof_bounds, axes, center), base, roof)
+
+
+def _strip_outline(points, building, hall):
+    """Refine a raster enclosure using opposed facade peaks in transverse slices."""
+    ring = building.footprint_xz
+    edges = np.roll(ring,-1,axis=0)-ring
+    lengths = np.linalg.norm(edges,axis=1)
+    j = int(np.argmin(lengths))
+    axes = np.roll(edges/lengths[:,None],-j,axis=0)[:2]
+    width, length = np.roll(lengths,-j)[:2]
+    height = building.eaves_y-building.ground_y
+    if height < 8 or width < 8 or length < 35:
+        return ring
+    y = points[:,1]-building.eaves_y
+    inside = (y>-height)&(y<4)
+    x,s = ((points[inside][:,[0,2]]-ring[j])@axes.T).T
+    local = (x>-5)&(x<width+5)&(s>-5)&(s<length+5)
+    x,s,y = x[local],s[local],y[inside][local]
+    wall = (y>3-height)&(y<-2)
+    rows = []
+    for station in np.arange(5,length-4,4):
+        section = x[wall & (abs(s-station)<2)]
+        offsets = []
+        for d in (section, width-section):
+            counts, bins = np.histogram(d,np.arange(-1,min(4.,width*.35)+.01,.1))
+            peak = counts.argmax()
+            if counts[peak] < 30:
+                break
+            offsets.append(bins[peak]+.05)
+        if len(offsets)==2:
+            rows.append((station,(width+offsets[0]-offsets[1])/2))
+    if len(rows)<max(6,.5*length/4):
+        return ring
+    v,t = np.array(rows).T
+    k,b = np.polyfit(v,t,1)
+    keep = abs(t-k*v-b)<.35
+    if keep.sum()<max(5,.7*len(v)) or np.ptp(v[keep])<.6*length:
+        return ring
+    k,b = np.polyfit(v[keep],t[keep],1)
+    if abs(k) > np.tan(np.deg2rad(2)):
+        return ring
+    center = np.array([b+k*length/2,length/2])
+    rotation = np.array([[1.,-k],[k,1.]])/np.hypot(1,k)
+    roof = abs(y)<4.5
+    if roof.sum()<width*length:
+        return ring
+    u,v = ((np.c_[x[roof],s[roof]]-center)@rotation.T).T
+    # Keep the outer envelope, not the inset wall plane. The coarse survey
+    # cells are one metre wide, with a half diagonal of sqrt(0.5) metres.
+    half = np.percentile(abs(u),99.5)+np.sqrt(.5)
+    ends = np.percentile(v,[.5,99.5])
+    if abs(2*half-width)>1 or abs(ends.mean())>1 or np.ptp(ends)<.85*length:
+        return ring
+    rect = np.array([[-half,0],[half,0],[half,length],[-half,length]])
+    rect[:,1] += ends.mean()-length/2
+    result = (rect@rotation+center)@axes+ring[j]
+    result = np.roll(result,j,axis=0)
+    if np.linalg.norm(result-ring,axis=1).max()>2:
+        return ring
+    from shapely.geometry import Polygon
+    if Polygon(result).distance(Polygon(hall.footprint_xz))<1:
+        return ring
+    return result
 
 
 def _roof_edge_angle(region: np.ndarray) -> float | None:
@@ -284,6 +352,10 @@ def extract_primary_roof(points: np.ndarray, log=None, *,
         if adjacent is None:
             _log(log, "LOD2 邻近建筑：未找到屋面覆盖、间隙和周边地面均有支撑的长条建筑")
         else:
+            refined = _strip_outline(points, adjacent, buildings[0])
+            if refined is not adjacent.footprint_xz:
+                adjacent.footprint_xz = refined
+                _log(log, "LOD2 邻近建筑：按双侧实测墙线和屋面点细化长条楼轮廓")
             sides = sorted(np.linalg.norm(np.diff(adjacent.footprint_xz[:3], axis=0), axis=1))
             _log(log, f"LOD2 邻近建筑：提取独立屋面 {sides[1]:.1f} × {sides[0]:.1f}m，"
                       f"屋面距周边地面 {adjacent.eaves_y - adjacent.ground_y:.2f}m")

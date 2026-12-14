@@ -449,6 +449,100 @@ def _boxes_from_windows(wins: list, fr: dict,
     return keep
 
 
+def _dark_upper_windows(frame, clear_height):
+    """在棚顶以上的明亮外墙上提取暗色矩形，坐标从墙起点和地面量起。"""
+    scale = frame["scale"]
+    height = frame["height"]
+    rows = int((height - clear_height) * scale)
+    if rows < MIN_H * scale:
+        return []
+    gray = cv2.cvtColor(frame["image"][:rows], cv2.COLOR_BGR2GRAY)
+    mask = (gray < min(105, np.median(gray) - 50)).astype(np.uint8)
+    # 去掉横穿窗框的细分缝，再合并被窗梃分开的玻璃。
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 9), np.uint8))
+    stats = cv2.connectedComponentsWithStats(mask)[2]
+    boxes = []
+    for x, y, w, h, area in stats[1:]:
+        if min(x, gray.shape[1] - x - w, y, rows - y - h) < .15 * scale:
+            continue
+        if not (MIN_W <= w / scale <= MAX_W and MIN_H <= h / scale <= MAX_H
+                and w * h >= MIN_AREA_M2 * scale ** 2 and area >= .78 * w * h):
+            continue
+        boxes.append(((x + w / 2) / scale, height - (y + h / 2) / scale,
+                      w / scale, h / scale))
+    return boxes
+
+
+def _confirmed_windows(views):
+    """至少三张独立照片的位置和尺寸吻合才采用，每张照片只投一票。"""
+    result = []
+    for view in views:
+        for box in view:
+            matches = []
+            for other in views:
+                for candidate in other:
+                    if np.max(np.abs(np.subtract(candidate, box))) <= .18:
+                        matches.append(candidate)
+                        break
+            if len(matches) >= 3 and not any(
+                    np.linalg.norm(np.subtract(box[:2], prev[:2])) < .35 for prev in result):
+                result.append(tuple(map(float, np.median(matches, axis=0))))
+    return result
+
+
+def detect_above_sheds(sfm, dense, buildings, settings, log=None):
+    """检测贴棚主墙露出的上层窗，不改变其它立面。"""
+    from .lod_buildings import _point_in_poly
+    from .lod_detail import _ccw
+    from .windows import edge_key
+
+    sheds = [b for b in buildings if b.kind == "shed"]
+    cameras = getattr(dense, "cameras", None) or getattr(sfm, "cameras", None) or []
+    if cv2 is None or not sheds or not cameras:
+        return {}
+    directory = resolve_image_dir(sfm, settings)
+    if directory is None:
+        return {}
+    boxes = {}
+    for building in buildings:
+        if building.kind != "building":
+            continue
+        ring = _ccw(building.footprint_xz)
+        ground, eaves = building.ground_y, building.eaves_y
+        for a, b in zip(ring, np.roll(ring, -1, axis=0)):
+            length = np.linalg.norm(b - a)
+            if not 2.4 <= length <= 25:
+                continue
+            samples = np.linspace(a, b, 11)[1:-1]
+            adjacent = [s for s in sheds if _point_in_poly(samples, s.footprint_xz).mean() >= .7]
+            if not adjacent:
+                continue
+            clear = max(s.eaves_y for s in adjacent) - ground
+            normal = np.array([b[1] - a[1], a[0] - b[0]]) / length
+            views = {}
+            for cam in _best_views(cameras, a, b, ground, eaves, limit=len(cameras)):
+                _, r, t, *_ = _cam_pose(cam)
+                center = -r.T @ t
+                name = cam.get("name")
+                if not name or name in views or (center[[0, 1]] * [1, -1] - a) @ normal <= 0:
+                    continue
+                frame = rectify_wall_single_view(cam, directory, a, b, ground, eaves, px_per_m=80)
+                if frame is None:
+                    continue
+                views[name] = _dark_upper_windows(frame, clear)
+                if len(views) == 4:
+                    break
+            confirmed = _confirmed_windows(list(views.values()))
+            if confirmed:
+                key = edge_key(a, b)
+                boxes[key] = confirmed
+                if log:
+                    log(f"棚顶上方检窗：墙 {key}，{len(views)} 张照片，"
+                        f"窗中心及宽高(m) {np.round(confirmed, 3).tolist()}")
+    return boxes
+
+
 def detect_for_buildings(sfm, dense, buildings, settings,
                          log=None, keep_dir: Path | None = None,
                          walls: list | None = None) -> dict | None:

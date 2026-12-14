@@ -350,10 +350,36 @@ def _add_shed_door(mb: _DetailMesh, b, opt: DetailOptions, poly) -> None:
     _door(mb, base, ex, ez, opt)
 
 
+def _shed_blocks_window(sheds, base, ex, width):
+    """沿窗台宽度检查局部棚顶高度，保留棚顶上方的外窗。"""
+    from .lod_buildings import _gable_roof_y, _roof_y, cv2
+
+    if not sheds:
+        return False
+    # 窗台左右各比玻璃宽 12 cm（见 _window）。
+    half = width / 2 + .12
+    offsets = np.linspace(-half, half, 2 * int(np.ceil(half / .15)) + 1)
+    samples = base[[0, 2]] + offsets[:, None] * ex[[0, 2]]
+    for shed in sheds:
+        # 足迹栅格宽 35 cm，会把紧邻棚边的窗误判为遮挡。
+        ring = np.ascontiguousarray(shed.footprint_xz, np.float32)
+        inside = [cv2.pointPolygonTest(ring, (float(x), float(z)), True) >= -.001
+                  for x, z in samples]
+        planes = shed.roof_planes
+        height_at = (_gable_roof_y if shed.roof_style == "gable" and len(planes) >= 2
+                     else _roof_y)
+        ceiling = shed.roof_y_max if shed.roof_y_max > shed.eaves_y else None
+        for x, z in samples[inside]:
+            top = height_at(planes, x, z, shed.eaves_y, ceiling)
+            if base[1] <= top + .1:
+                return True
+    return False
+
+
 def _add_building(mb: _DetailMesh, b, opt: DetailOptions,
-                  shed_polys: list | None = None,
+                  sheds: list | None = None,
                   _detect_boxes: dict | None = None) -> None:
-    from .lod_buildings import _roof_y, _point_in_poly
+    from .lod_buildings import _roof_y
 
     poly = _ccw(b.footprint_xz)
     n = len(poly)
@@ -565,7 +591,8 @@ def _add_building(mb: _DetailMesh, b, opt: DetailOptions,
             # 这面墙有照片检出的窗：按真实位置摆（不再用等距网格）
             for (_bu, _by, _bw, _bh) in _boxes:
                 # 注意不要用 yc：它在本函数里是屋面高度
-                if _bu < margin or _bu > length - margin:
+                clearance = _bw / 2 + opt.frame_width if getattr(b, "measured_steps", False) else margin
+                if _bu < clearance or _bu > length - clearance:
                     continue
                 _ytop = ya + (yc - ya) * (_bu / length)
                 _yw = min(ground + _by, _ytop - 0.25)
@@ -576,6 +603,8 @@ def _add_building(mb: _DetailMesh, b, opt: DetailOptions,
                         for _pu, _pw in _placed_door_uv):
                     continue          # 与门同一位置的窗不重复摆
                 _base = P(_bu, _yw - _bh * 0.5, 0.0)
+                if _shed_blocks_window(sheds, _base, ex, _bw):
+                    continue
                 _window(mb, _base, ex, ez, opt, _bh, w=_bw)
             # 入口门放在窗口跳过的后面，别被 continue 吃掉
             if (not _has_any_door) and i == door_i and length >= 2.4:
@@ -599,18 +628,8 @@ def _add_building(mb: _DetailMesh, b, opt: DetailOptions,
                 if wh < 0.7:
                     continue
                 base = P(u, y0, 0.0)
-                if shed_polys:
-                    skip_win = False
-                    xz = np.array([[float(base[0]), float(base[2])]], np.float64)
-                    for sp in shed_polys:
-                        try:
-                            if bool(_point_in_poly(xz, sp)[0]):
-                                skip_win = True
-                                break
-                        except Exception:
-                            pass
-                    if skip_win:
-                        continue
+                if _shed_blocks_window(sheds, base, ex, opt.window_width):
+                    continue
                 _window(mb, base, ex, ez, opt, wh)
 
         # 入口：对准凹廊/雨棚所在边；没有凹廊时才退回最长墙
@@ -623,14 +642,14 @@ def build_detail_mesh(buildings, options: DetailOptions | None = None, *, face_o
     """返回 detail 的 V,F,face_types；失败/无细节时返回空数组。"""
     opt = options or DetailOptions()
     mb = _DetailMesh()
-    shed_polys = [
-        b.footprint_xz for b in buildings
+    sheds = [
+        b for b in buildings
         if str(getattr(b, "kind", "")) == "shed" and getattr(b, "footprint_xz", None) is not None
     ]
     for bi, b in enumerate(buildings):
         start = len(mb.faces)
         try:
-            _add_building(mb, b, opt, shed_polys=shed_polys,
+            _add_building(mb, b, opt, sheds=sheds,
                           _detect_boxes=getattr(opt, "window_boxes", None))
         except Exception:
             continue
@@ -652,7 +671,8 @@ def _material_color(typ: str) -> np.ndarray:
     return STANDARD_FACE_COLORS.get(typ, STANDARD_FACE_COLORS["wall"])
 
 
-def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None, *, palette=None) -> tuple:
+def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None, *, palette=None,
+                      industrial=False) -> tuple:
     """按面类型写 OBJ + MTL，Blender/MeshLab 打开后直接带材质分组。"""
     from pathlib import Path
 
@@ -690,7 +710,13 @@ def write_grouped_obj(path, V, F, face_types, mtl_name: str | None = None, *, pa
             f.write(f"newmtl {typ}\n")
             f.write(f"Ka {c[0]:.4f} {c[1]:.4f} {c[2]:.4f}\n")
             f.write(f"Kd {c[0]:.4f} {c[1]:.4f} {c[2]:.4f}\n")
-            if base == "glass":
+            if industrial and base in {"glass", "trim", "door", "canopy", "roof"}:
+                # Opaque glazing and satin metal. No UV maps or baked highlights.
+                specular, exponent = {"glass": (.32, 72), "trim": (.14, 30),
+                                      "door": (.035, 8), "canopy": (.10, 22),
+                                      "roof": (.09, 18)}[base]
+                f.write(f"Ks {specular} {specular} {specular}\nNs {exponent}\nillum 2\nd 1.0\n")
+            elif base == "glass":
                 f.write("Ks 0.55 0.62 0.70\nNs 80\nillum 2\nd 1.0\n")
             elif base == "roof":
                 f.write("Ks 0.06 0.06 0.06\nNs 12\nillum 2\nd 1.0\n")

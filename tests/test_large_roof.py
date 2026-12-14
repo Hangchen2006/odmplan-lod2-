@@ -91,3 +91,16 @@ def test_main_roof_discards_same_height_patch_joined_by_a_narrow_strip():
     assert not _point_in_poly(np.array([[97.0, 115.0]]), main.footprint_xz)[0]
     assert raised.kind == "roof_structure"
     assert raised.eaves_y == 15.5
+
+
+def test_wide_survey_prefers_prominent_neighbor_over_larger_low_shed():
+    x, z = np.meshgrid(np.arange(110), np.arange(105))
+    hall = (x >= 12) & (x < 98) & (z >= 30) & (z < 75)
+    neighbor = (x >= 25) & (x < 75) & (z >= 80) & (z < 89)
+    shed = (x >= 8) & (x < 100) & (z >= 10) & (z < 22)
+    y = np.select([hall, neighbor, shed], [13., 24., 7.], default=0.)
+    grid = np.column_stack((x.ravel(), y.ravel(), z.ravel()))
+    points = np.concatenate([grid + [s, 0, s] for s in (.1,.3,.6)])
+    main, adjacent = extract_primary_roof(points, include_adjacent=True)
+    assert main.eaves_y == 13
+    assert adjacent.eaves_y == 24

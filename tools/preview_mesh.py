@@ -17,7 +17,7 @@ import numpy as np
 
 
 def render(V, T, C, az=35.0, el=18.0, size=1200, fov=38.0, bg=(24, 26, 30),
-           frame_from=None):
+           frame_from=None, perspective_depth=False):
     V = np.asarray(V, np.float64)
     T = np.asarray(T, np.int64)
     C = np.asarray(C, np.float64) if C is not None and len(C) else np.full((len(V), 3), 200.0)
@@ -78,7 +78,11 @@ def render(V, T, C, az=35.0, el=18.0, size=1200, fov=38.0, bg=(24, 26, 30),
         m = (w0 >= -1e-6) & (w1 >= -1e-6) & (w2 >= -1e-6)
         if not m.any():
             continue
-        z = w0 * zc[tri[i, 0]] + w1 * zc[tri[i, 1]] + w2 * zc[tri[i, 2]]
+        if perspective_depth:
+            # Screen-space barycentric coordinates interpolate inverse camera depth.
+            z = 1.0 / (w0 / zc[tri[i, 0]] + w1 / zc[tri[i, 1]] + w2 / zc[tri[i, 2]])
+        else:
+            z = w0 * zc[tri[i, 0]] + w1 * zc[tri[i, 1]] + w2 * zc[tri[i, 2]]
         sub = depth[y0:y1 + 1, x0:x1 + 1]
         hit = m & (z < sub)
         if not hit.any():
