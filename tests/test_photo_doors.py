@@ -19,6 +19,18 @@ from recon.pipeline import ReconstructionPipeline
 from recon.windows import edge_key
 
 
+def test_door_python_prefers_project_and_falls_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(photo_doors, "REPO", tmp_path)
+    external = tmp_path / "external.exe"
+    external.touch()
+    monkeypatch.setenv("ODMPLAN_DOOR_PYTHON", str(external))
+    assert photo_doors.find_door_python() == str(external)
+    local = tmp_path / "tools" / ".venv-door" / "Scripts" / "python.exe"
+    local.parent.mkdir(parents=True)
+    local.touch()
+    assert photo_doors.find_door_python() == str(local)
+
+
 def _building(w=12.0, d=8.0, eaves=6.6):
     poly = np.array([[0, 0], [w, 0], [w, d], [0, d]], np.float64)
     return lod.Building(

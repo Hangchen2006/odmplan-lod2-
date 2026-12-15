@@ -46,6 +46,9 @@ SCORE_MIN = 0.50
 
 def find_door_python() -> str | None:
     """找能跑检门的环境（torch + ultralytics + transformers）。"""
+    local = REPO / "tools" / ".venv-door" / "Scripts" / "python.exe"
+    if local.is_file():
+        return str(local)
     for key in ("ODMPLAN_DOOR_PYTHON", "DOOR_PYTHON"):
         p = os.environ.get(key, "")
         if p and Path(p).exists():

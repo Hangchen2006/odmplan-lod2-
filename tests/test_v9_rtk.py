@@ -10,6 +10,25 @@ def errors(*values):
     return {str(i): v for i,v in enumerate(values)}
 
 
+def test_local_drift_triggers_retry_in_capture_order(tmp_path, monkeypatch):
+    fixed = [dict(file=str(i), timestamp=f"2026-01-01T12:00:{i:02d}") for i in range(40)]
+    drift = errors(*([.25]*37 + [3., 3., 3.]))
+    drift = dict(sorted(drift.items(), key=lambda item: int(item[0]) % 3))
+    assert not sfm._rtk_review(drift, 40, 40)["reasons"]
+    good = errors(*([.25]*40))
+    monkeypatch.setattr(sfm.dji, "align_reconstruction_to_gps",
+                        lambda model, *args, **kw: dict(errors_m=model.errors))
+    initial = SimpleNamespace(num_reg_images=lambda: 40, errors=drift)
+    retry = SimpleNamespace(num_reg_images=lambda: 40, errors=good)
+    selected, check, _ = sfm._validated_mapping(
+        initial, fixed[::-1], lambda *a, **k: retry, tmp_path,
+        forced=True, night=False, fix_focal=True, log=None, cancel=None)
+    assert selected is retry and check["tag"] == "rtk_retry_auto"
+    for value in (2., .25):
+        drift["38"] = value
+        assert not sfm._rtk_review(drift, 40, 40, fixed=fixed)["reasons"]
+
+
 @pytest.mark.parametrize('values,reason',[
     ([.2]*219 + [50.]*9,'RMSE'),
     ([.2]*58 + [1.4]*12,'内点'),

@@ -446,7 +446,7 @@ def _night_rtk_ok(fit, fixed_count):
     return bool(fit and not _rtk_reasons(fit, fixed_count, fit["registered"]))
 
 
-def _rtk_review(errors, fixed_count, registered):
+def _rtk_review(errors, fixed_count, registered, *, fixed=()):
     """Evaluate only fixed RTK positions, including the worst individual pose."""
     values = np.asarray(list(errors.values()), dtype=float)
     valid = bool(len(values) and np.isfinite(values).all())
@@ -457,6 +457,22 @@ def _rtk_review(errors, fixed_count, registered):
                camera_max_error=maximum,
                errors_m={k:v if math.isfinite(v) else None for k,v in errors.items()})
     fit["reasons"] = _rtk_reasons(fit, fixed_count, registered)
+    # A local block can drift together while the global 90% test still passes.
+    # Use capture order, never COLMAP's image iteration order.
+    if valid and fixed:
+        times = [dji._parse_time(m.get("timestamp") or "") for m in fixed]
+        if all(times) and len({dt.tzinfo is None for dt in times}) == 1:
+            streak = []
+            for _, meta in sorted(zip(times, fixed), key=lambda item: item[0]):
+                name = meta.get("file")
+                if errors.get(name, 0.) <= 2.:
+                    streak.clear()
+                    continue
+                streak.append(name)
+                if len(streak) == 3:
+                    fit["reasons"].append(
+                        f"连续三张固定解相机偏差超过 2 米（{streak[0]} 至 {name}）")
+                    break
     return fit
 
 
@@ -528,7 +544,7 @@ def _validated_mapping(model, fixed, attempt, workspace, *, forced, night,
             try:
                 fit = dji.align_reconstruction_to_gps(
                     candidate, fixed, apply_transform=False, include_errors=True)
-                row.update(_rtk_review(fit.get("errors_m", {}), len(fixed), count))
+                row.update(_rtk_review(fit.get("errors_m", {}), len(fixed), count, fixed=fixed))
                 if tag.startswith("rtk_retry_sigma"):
                     row["visual"] = _visual_support(candidate)
                     if not row["visual"]["passed"]:
@@ -961,7 +977,7 @@ def run_sfm(frame_dir: Path, workspace: Path, settings: Settings,
         try:
             if guarded:
                 errors = dji.apply_reviewed_alignment(recon, fixed_rtk, approved)
-                final = _rtk_review(errors, len(fixed_rtk), registered)
+                final = _rtk_review(errors, len(fixed_rtk), registered, fixed=fixed_rtk)
                 review_path = workspace / "rtk_review.json"
                 report = json.loads(review_path.read_text(encoding="utf8"))
                 report["final"] = final

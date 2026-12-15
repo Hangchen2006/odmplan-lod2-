@@ -16,7 +16,7 @@ py -3.12 -m venv .venv
 ```
 
 - Python 包之外还需要配置 [COLMAP 和 OpenMVS](tools/README.md)。本机使用 CUDA COLMAP 4.2.1 和 OpenMVS 2.4.0，分别放在 `tools/colmap-4.2.1-cuda` 和 `tools/openmvs-2.4.0-cuda`，需兼容的 NVIDIA 驱动。Git 不包含这些二进制包。PyTorch 可选回退只适用于支持该路径的模块。
-- 照片检门使用独立解释器。将 `ODMPLAN_DOOR_PYTHON` 设为已装 torch、ultralytics、transformers 的 python.exe 绝对路径。准备 `third_party/archivision_yolo/weights/best.pt` 以及该账户可离线加载的 `IDEA-Research/grounding-dino-tiny` 缓存。工厂立面检测使用 ArchiVision。缺失环境时查看运行日志，不应将示意门窗计作照片证据。
+- 照片检门和工厂立面检测优先使用项目根目录下的 `tools/.venv-door/Scripts/python.exe`。本地解释器不存在时，可用 `ODMPLAN_DOOR_PYTHON` 指定外部解释器。环境需要可用的 CUDA、torch、ultralytics 和 transformers。本机虚拟环境共享系统 Python 3.12 的 PyTorch，换机需重建环境。准备 `third_party/archivision_yolo/weights/best.pt` 以及该账户可离线加载的 `IDEA-Research/grounding-dino-tiny` 缓存。工厂立面检测使用 ArchiVision。缺失环境时查看运行日志，不应将示意门窗计作照片证据。
 - 默认测试仅收集 `tests/test_*.py`。运行目录、样例数据、模型权重和诊断脚本不随源码分发。
 
 ## 输出和复核
